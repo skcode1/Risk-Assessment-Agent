@@ -133,15 +133,22 @@ class AuthorizationException(BaseAppException):
 
 
 class IdempotencyConflictException(BaseAppException):
+    """Raised when an Idempotency-Key conflicts on payload hash or in-flight lock timeout."""
+
     def __init__(
-        self, idempotency_key: str, context: dict[str, Any] | None = None
+        self,
+        idempotency_key: str,
+        message: str = "Idempotency-Key was already used with a different request payload.",
+        error_code: str = "IDEMPOTENCY_CONFLICT",
+        status_code: int = 409,
+        context: dict[str, Any] | None = None,
     ) -> None:
-        ctx = context or {}
-        ctx["idempotency_key"] = idempotency_key
+        ctx = dict(context) if context else {}
+        ctx.setdefault("idempotency_key", idempotency_key)
         super().__init__(
-            message=f"Request with key '{idempotency_key}' is already processing.",
-            error_code="IDEMPOTENCY_LOCKED",
-            status_code=409,
+            message=message,
+            error_code=error_code,
+            status_code=status_code,
             context=ctx,
         )
 

@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.schemas import StrictExternalId, StrictUUID
 from app.core.database import get_db_session
-from app.core.exceptions import IdempotencyConflictException
+from app.core.idempotency import IdempotencyManager
 from app.core.redis import get_redis_client
 from app.core.security import TokenClaims, require_scopes
 from app.core.telemetry import get_tracer
@@ -70,43 +70,34 @@ async def ingest_investigation_telemetry(
         span.set_attribute("correlation_id", str(request.correlation_id))
         span.set_attribute("detection_event_id", str(request.detection_event_id))
 
-        # Idempotency check
-        redis_lock_key = f"idemp:inv:{idempotency_key}" if idempotency_key else None
-        lock_acquired = False
-
-        if redis_lock_key:
-            span.set_attribute("idempotency_key", idempotency_key)
-            acquired = await redis.set(redis_lock_key, "PROCESSING", ex=60, nx=True)
-            if not acquired:
-                cached_payload = await redis.get(redis_lock_key)
-                if cached_payload and cached_payload != "PROCESSING":
-                    response.status_code = status.HTTP_200_OK
-                    return InvestigationResponse.model_validate_json(cached_payload)
-                raise IdempotencyConflictException(idempotency_key=str(idempotency_key))
-            lock_acquired = True
-
-        try:
+        async def _execute_ingest() -> tuple[int, InvestigationResponse]:
             investigation_service = InvestigationOrchestrationService(
                 db_session=db,
                 redis_client=redis,
             )
-
-            result: InvestigationResponse = (
-                await investigation_service.ingest_investigation(
-                    request=request,
-                    actor_identifier=claims.preferred_username or claims.sub,
-                )
+            result = await investigation_service.ingest_investigation(
+                request=request,
+                actor_identifier=claims.preferred_username or claims.sub,
             )
+            return status.HTTP_201_CREATED, result
 
-            if redis_lock_key and lock_acquired:
-                await redis.set(redis_lock_key, result.model_dump_json(), ex=3600)
+        if idempotency_key:
+            span.set_attribute("idempotency_key", idempotency_key)
+            idempotency_manager = IdempotencyManager(redis)
+            outcome = await idempotency_manager.execute(
+                claims=claims,
+                idempotency_key=idempotency_key,
+                payload=request,
+                target_params={"route": "POST:/v1/investigations"},
+                operation=_execute_ingest,
+            )
+            if outcome.replayed:
+                response.status_code = status.HTTP_200_OK
+                return InvestigationResponse.model_validate(outcome.response_body)
+            return outcome.response_body
 
-            return result
-
-        except Exception:
-            if redis_lock_key and lock_acquired:
-                await redis.delete(redis_lock_key)
-            raise
+        _, result = await _execute_ingest()
+        return result
 
 
 @router.get(

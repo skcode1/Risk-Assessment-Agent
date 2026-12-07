@@ -41,6 +41,9 @@ class TokenClaims(BaseModel):
     sub: str = Field(
         ..., description="Subject identifier (User/Agent UUID or system identifier)"
     )
+    tenant_id: str | None = Field(
+        default=None, description="Verified tenant/organization identifier"
+    )
     preferred_username: str | None = Field(
         default=None, description="Human-readable identity name"
     )
@@ -282,8 +285,17 @@ async def decode_and_verify_token(token: str) -> TokenClaims:
     else:
         parsed_scopes = []
 
+    raw_tenant = payload.get("tenant_id") or payload.get("tid") or payload.get("org_id")
+
+    raw_tenant = (
+        payload.get("tenant_id")
+        or payload.get("tid")
+        or payload.get("org_id")
+    )
+
     return TokenClaims(
         sub=str(raw_sub),
+        tenant_id=str(raw_tenant) if raw_tenant is not None else None,
         preferred_username=payload.get("preferred_username"),
         roles=payload.get("roles", []),
         scopes=parsed_scopes,

@@ -36,10 +36,8 @@ from app.api.v1.adapters import (
 )
 from app.api.v1.schemas import StrictExternalId, StrictUUID
 from app.core.database import get_db_session
-from app.core.exceptions import (
-    AssessmentNotFoundException,
-    IdempotencyConflictException,
-)
+from app.core.exceptions import AssessmentNotFoundException
+from app.core.idempotency import IdempotencyManager
 from app.core.redis import get_redis_client
 from app.core.security import TokenClaims, require_roles, require_scopes
 from app.core.telemetry import get_tracer
@@ -128,54 +126,55 @@ async def evaluate_risk_assessment(
                 content=exc.to_dict(),
             )
 
-        redis_lock_key = f"idemp:{idempotency_key}" if idempotency_key else None
-        lock_acquired = False
-
-        if redis_lock_key:
-            span.set_attribute("idempotency_key", idempotency_key)
-            acquired = await redis.set(redis_lock_key, "PROCESSING", ex=60, nx=True)
-            if not acquired:
-                cached_payload = await redis.get(redis_lock_key)
-                if cached_payload and cached_payload != "PROCESSING":
-                    response.status_code = status.HTTP_200_OK
-                    return V1RiskAssessmentResponse.model_validate_json(cached_payload)
-                raise IdempotencyConflictException(idempotency_key=str(idempotency_key))
-            lock_acquired = True
-
-        try:
+        async def _execute_assessment() -> tuple[int, V1RiskAssessmentResponse]:
             risk_service = RiskOrchestrationService(
                 db_session=db,
                 redis_client=redis,
             )
-
             assessment_domain, assessment_model = await risk_service.assess_domain_risk(
                 detection=detection_domain,
                 investigation=investigation_domain,
                 policy_version=policy_version,
             )
-
             v1_result = to_v1_risk_response(
                 assessment_domain,
                 policy_id=assessment_model.policy_id,
                 created_at=assessment_model.created_at,
             )
+            return status.HTTP_201_CREATED, v1_result
 
-            if redis_lock_key and lock_acquired:
-                await redis.set(redis_lock_key, v1_result.model_dump_json(), ex=3600)
+        if idempotency_key:
+            span.set_attribute("idempotency_key", idempotency_key)
+            idempotency_manager = IdempotencyManager(redis)
+            try:
+                outcome = await idempotency_manager.execute(
+                    claims=claims,
+                    idempotency_key=idempotency_key,
+                    payload=request,
+                    target_params={
+                        "route": "POST:/v1/risk-assessments",
+                        "policy_version": policy_version,
+                    },
+                    operation=_execute_assessment,
+                )
+            except V1AdapterValidationError as exc:
+                return JSONResponse(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    content=exc.to_dict(),
+                )
+            if outcome.replayed:
+                response.status_code = status.HTTP_200_OK
+                return V1RiskAssessmentResponse.model_validate(outcome.response_body)
+            return outcome.response_body
 
+        try:
+            _, v1_result = await _execute_assessment()
             return v1_result
-
         except V1AdapterValidationError as exc:
-            if redis_lock_key and lock_acquired:
-                await redis.delete(redis_lock_key)
             return JSONResponse(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 content=exc.to_dict(),
             )
-        except Exception:
-            if redis_lock_key and lock_acquired:
-                await redis.delete(redis_lock_key)
-            raise
 
 
 @router.get(
