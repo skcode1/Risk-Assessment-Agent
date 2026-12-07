@@ -72,6 +72,12 @@ class TestCIWorkflowSecurityGates:
                 if v.strip()
             }
             assert {"os", "library"}.issubset(vuln_types)
+            if str(with_cfg.get("format", "")).lower() == "sarif":
+                assert with_cfg.get("limit-severities-for-sarif") is True, (
+                    f"SARIF Trivy step in job '{job_name}' must set "
+                    "limit-severities-for-sarif: true so LOW/MEDIUM/UNKNOWN findings "
+                    "do not bypass the HIGH,CRITICAL filter."
+                )
 
     def test_trivy_scan_executes_after_local_build_and_before_registry_push(
         self,
@@ -94,6 +100,13 @@ class TestCIWorkflowSecurityGates:
                 if with_cfg.get("push") is True:
                     push_indices.append(idx)
                 elif with_cfg.get("load") is True:
+                    assert with_cfg.get("platforms") == "linux/amd64", (
+                        "Local Docker load build must specify single-arch platforms: linux/amd64."
+                    )
+                    assert with_cfg.get("no-cache") is True, (
+                        "Local security-scan Docker build must set no-cache: true so "
+                        "apt-get OS security upgrades are never skipped by stale cache."
+                    )
                     local_build_indices.append(idx)
 
         assert local_build_indices, "Expected local Docker build step with load: true."
@@ -125,10 +138,12 @@ class TestCIWorkflowSecurityGates:
 
     def test_dockerfile_applies_os_upgrades_and_patched_python_toolchain(self) -> None:
         dockerfile_text = DOCKERFILE_PATH.read_text(encoding="utf-8")
+        assert dockerfile_text.count("FROM python:3.12-slim-bookworm") == 2
         assert "apt-get upgrade -y" in dockerfile_text
         assert dockerfile_text.count("apt-get upgrade -y") >= 2
         assert "pip>=26.3" in dockerfile_text
         assert "setuptools>=84.1.0" in dockerfile_text
+        assert "wheel>=0.46.2" in dockerfile_text
 
     def test_blocking_pip_audit_and_downstream_job_gating(self) -> None:
         workflow = _load_ci_workflow()

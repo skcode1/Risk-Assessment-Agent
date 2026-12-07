@@ -33,7 +33,7 @@ jobs:
       - name: Install dependencies
         run: |
           cd backend
-          python -m pip install --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.45.1"
+          python -m pip install --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.46.2"
           pip install --prefer-binary ruff mypy "pip-audit>=2.10.1"
           pip install --prefer-binary -r requirements.txt -r app/requirements.txt
 
@@ -253,13 +253,14 @@ jobs:
         with:
           context: .
           file: ./backend/Dockerfile
+          platforms: linux/amd64
           load: true
           push: false
+          no-cache: true
           tags: |
             ${{ steps.repo_name.outputs.image_ref }}
             ${{ steps.repo_name.outputs.image_name }}:latest
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Blocking Trivy image vulnerability scan (HIGH/CRITICAL)
@@ -270,6 +271,7 @@ jobs:
           format: "table"
           exit-code: "1"
           ignore-unfixed: true
+          trivyignores: ".trivyignore"
           vuln-type: "os,library"
           severity: "HIGH,CRITICAL"
 
@@ -282,6 +284,8 @@ jobs:
           output: "trivy-results.sarif"
           exit-code: "1"
           ignore-unfixed: true
+          limit-severities-for-sarif: true
+          trivyignores: ".trivyignore"
           vuln-type: "os,library"
           severity: "HIGH,CRITICAL"
 
@@ -296,6 +300,7 @@ jobs:
         with:
           context: .
           file: ./backend/Dockerfile
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

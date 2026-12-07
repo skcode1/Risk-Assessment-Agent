@@ -2,7 +2,7 @@
 # Multi-stage build for minimal attack surface and small image size
 
 # Build stage
-FROM python:3.12-slim AS builder
+FROM python:3.12-slim-bookworm AS builder
 
 WORKDIR /app
 
@@ -16,11 +16,11 @@ RUN apt-get update \
 
 # Upgrade packaging toolchain before installing pinned runtime dependencies
 COPY backend/app/requirements.txt .
-RUN pip install --no-cache-dir --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.45.1" \
+RUN pip install --no-cache-dir --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.46.2" \
     && pip install --no-cache-dir --user -r requirements.txt
 
 # Runtime stage
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim-bookworm AS runtime
 
 # Create non-root user
 RUN groupadd -r appuser && useradd -r -g appuser appuser
@@ -33,7 +33,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         libpq5 \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.45.1"
+    && pip install --no-cache-dir --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.46.2"
 
 # Copy Python dependencies from builder
 COPY --from=builder /root/.local /home/appuser/.local
