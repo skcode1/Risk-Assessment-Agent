@@ -59,6 +59,22 @@ class InvariantViolationException(BaseAppException):
         )
 
 
+class InsufficientEvidenceException(BaseAppException):
+    """Raised when investigation evidence is missing, empty, or incomplete."""
+
+    def __init__(
+        self,
+        message: str = "Insufficient investigation evidence to compute a risk score.",
+        context: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(
+            message=message,
+            error_code="INSUFFICIENT_EVIDENCE",
+            status_code=422,
+            context=context,
+        )
+
+
 class PolicyNotFoundException(BaseAppException):
     def __init__(
         self, policy_identifier: str, context: dict[str, Any] | None = None
@@ -146,15 +162,40 @@ async def value_error_handler(_: Request, exc: ValueError) -> JSONResponse:
     )
 
 
+_EVIDENCE_FIELDS = {
+    "investigation_result",
+    "touched_endpoints_detail",
+    "evidence_summary",
+    "event_frequency",
+    "endpoints_touched",
+    "endpoint_class",
+    "telemetry",
+}
+
+
 async def validation_exception_handler(
     _: Request, exc: RequestValidationError
 ) -> JSONResponse:
     encoded_errors = _sanitize_json_value(jsonable_encoder(exc.errors()))
+    is_insufficient_evidence = any(
+        isinstance(err, dict)
+        and any(str(part) in _EVIDENCE_FIELDS for part in err.get("loc", ()))
+        for err in encoded_errors
+    )
     return JSONResponse(
         status_code=422,
         content={
-            "error_code": "REQUEST_VALIDATION_ERROR",
-            "message": "Validation failed for request parameters or body.",
+            "error_code": (
+                "INSUFFICIENT_EVIDENCE"
+                if is_insufficient_evidence
+                else "REQUEST_VALIDATION_ERROR"
+            ),
+            "message": (
+                "Insufficient investigation evidence: required telemetry, "
+                "touched endpoints, or evidence artifacts are missing or invalid."
+                if is_insufficient_evidence
+                else "Validation failed for request parameters or body."
+            ),
             "status_code": 422,
             # jsonable_encoder + _sanitize_json_value handles non-serializable ctx
             # values and non-finite floats (NaN/Inf/-Inf).

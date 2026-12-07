@@ -52,16 +52,16 @@ def _ensure_strict_finite_number(value: Any, *, field_name: str) -> float:
     return 0.0 if numeric == 0.0 else numeric
 
 
-def _ensure_strict_non_bool_int(value: Any, *, field_name: str) -> int:
+def _ensure_strict_non_bool_int(
+    value: Any, *, field_name: str, min_value: int = 0
+) -> int:
     """Reject booleans, floats, and strings for integer telemetry counters."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(
             f"Field '{field_name}' must be a non-boolean integer, got {type(value).__name__} ({value!r})."
         )
-    if value < 0:
-        raise ValueError(
-            f"Field '{field_name}' must be non-negative (>= 0), got {value}."
-        )
+    if value < min_value:
+        raise ValueError(f"Field '{field_name}' must be >= {min_value}, got {value}.")
     return value
 
 
@@ -318,18 +318,29 @@ class V1InvestigationTelemetry(BaseModel):
         int,
         Field(
             ...,
-            ge=0,
-            description="Observed recurrence count across the correlation window.",
+            ge=1,
+            description=(
+                "Observed recurrence count across the correlation window; "
+                "must be >= 1 (positive observed event evidence required)."
+            ),
         ),
     ]
     endpoints_touched: Annotated[
         int,
-        Field(..., ge=0, description="Unique endpoints touched in lateral activity."),
+        Field(
+            ...,
+            ge=1,
+            description=("Unique endpoints touched in lateral activity; must be >= 1."),
+        ),
     ]
     endpoint_class: Annotated[
         EndpointClass,
         Field(
-            ..., description="Dominant or highest-severity endpoint sensitivity tier."
+            ...,
+            description=(
+                "Explicitly supplied dominant or highest-severity endpoint "
+                "sensitivity tier (never defaulted)."
+            ),
         ),
     ]
     historical_incident_count: Annotated[
@@ -351,15 +362,15 @@ class V1InvestigationTelemetry(BaseModel):
         ),
     ]
 
-    @field_validator(
-        "event_frequency",
-        "endpoints_touched",
-        "historical_incident_count",
-        mode="before",
-    )
+    @field_validator("event_frequency", "endpoints_touched", mode="before")
     @classmethod
-    def validate_counters(cls, v: Any, info: Any) -> int:
-        return _ensure_strict_non_bool_int(v, field_name=info.field_name)
+    def validate_positive_counters(cls, v: Any, info: Any) -> int:
+        return _ensure_strict_non_bool_int(v, field_name=info.field_name, min_value=1)
+
+    @field_validator("historical_incident_count", mode="before")
+    @classmethod
+    def validate_non_negative_counters(cls, v: Any, info: Any) -> int:
+        return _ensure_strict_non_bool_int(v, field_name=info.field_name, min_value=0)
 
     @field_validator("severity_hint", mode="before")
     @classmethod
@@ -400,8 +411,12 @@ class V1InvestigationResult(BaseModel):
     touched_endpoints_detail: Annotated[
         list[V1TouchedEndpoint],
         Field(
-            default_factory=list,
-            description="Itemized assets touched during investigation.",
+            ...,
+            min_length=1,
+            description=(
+                "Non-empty list of concrete assets touched during investigation "
+                "(at least 1 endpoint required)."
+            ),
         ),
     ]
     mitre_attack_techniques: Annotated[
@@ -413,8 +428,12 @@ class V1InvestigationResult(BaseModel):
     evidence_summary: Annotated[
         dict[str, Any],
         Field(
-            default_factory=dict,
-            description="Structured investigation evidence summary.",
+            ...,
+            min_length=1,
+            description=(
+                "Non-empty structured investigation evidence summary "
+                "(at least 1 concrete evidence artifact required)."
+            ),
         ),
     ]
     investigated_at: Annotated[

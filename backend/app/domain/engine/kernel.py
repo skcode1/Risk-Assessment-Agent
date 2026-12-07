@@ -17,6 +17,7 @@ from app.domain.engine.calculators.behavior import DynamicBehaviorCalculator
 from app.domain.engine.calculators.frequency import DynamicFrequencyCalculator
 from app.domain.engine.calculators.history import DynamicHistoryCalculator
 from app.domain.engine.calculators.sensitivity import DynamicSensitivityCalculator
+from app.domain.engine.invariants import ScoringInvariantVerifier
 from app.domain.engine.resolver import DynamicRiskCategoryResolver
 from app.domain.models.assessment import (
     AppliedPolicySnapshot,
@@ -86,6 +87,7 @@ class DeterministicRiskScoringKernel(RiskScoringEngineInterface):
         sensitivity_calculator: DynamicSensitivityCalculator | None = None,
         history_calculator: DynamicHistoryCalculator | None = None,
         category_resolver: DynamicRiskCategoryResolver | None = None,
+        invariant_verifier: ScoringInvariantVerifier | None = None,
     ) -> None:
         self._behavior_calculator = behavior_calculator or DynamicBehaviorCalculator()
         self._frequency_calculator = (
@@ -96,6 +98,7 @@ class DeterministicRiskScoringKernel(RiskScoringEngineInterface):
         )
         self._history_calculator = history_calculator or DynamicHistoryCalculator()
         self._category_resolver = category_resolver or DynamicRiskCategoryResolver()
+        self._invariant_verifier = invariant_verifier or ScoringInvariantVerifier()
 
     def evaluate(
         self,
@@ -107,7 +110,15 @@ class DeterministicRiskScoringKernel(RiskScoringEngineInterface):
         """
         Calculates normalized components, executes strict Decimal weighted arithmetic,
         resolves categorical rating via policy thresholds, and constructs an immutable RiskAssessment.
+
+        Enforces pre-scoring input and investigation evidence invariants before
+        invoking any sub-score calculator.
         """
+        self._invariant_verifier.verify_inputs(
+            detection=detection,
+            investigation=investigation,
+            policy=policy,
+        )
         params = runtime_parameters or {}
 
         # 1. Dynamically compute the 4 normalized sub-scores (0-100 scale)

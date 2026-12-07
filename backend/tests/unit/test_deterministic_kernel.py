@@ -275,6 +275,10 @@ class TestFullPipelineEvaluation:
                     endpoint_class=EndpointClass.DOMAIN_CONTROLLER,
                 ),
             ],
+            evidence_summary={
+                "corroborated_events": 17,
+                "lateral_hosts_observed": 4,
+            },
         )
 
         assessment = scoring_kernel.evaluate(

@@ -382,5 +382,9 @@ def canonical_spec_payload() -> dict[str, Any]:
                     "is_compromised": True,
                 }
             ],
+            "evidence_summary": {
+                "corroborated_events": 17,
+                "source_artifact": "edr-telemetry-correlation",
+            },
         },
     }

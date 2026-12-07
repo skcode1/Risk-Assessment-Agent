@@ -196,17 +196,27 @@ def _v1_payload(
                     "is_compromised": True,
                 }
             ],
+            "evidence_summary": {
+                "corroborated_events": 17,
+                "source_artifact": "edr-process-lineage",
+            },
         },
     }
 
 
+@pytest.fixture
+def fake_db_session() -> _InMemoryAsyncSession:
+    return _InMemoryAsyncSession(_build_seed_policy_model())
+
+
 @pytest_asyncio.fixture
-async def v1_client() -> AsyncGenerator[AsyncClient, None]:
-    db_session = _InMemoryAsyncSession(_build_seed_policy_model())
+async def v1_client(
+    fake_db_session: _InMemoryAsyncSession,
+) -> AsyncGenerator[AsyncClient, None]:
     redis_client = _InMemoryAsyncRedis()
 
     async def _override_db() -> AsyncGenerator[_InMemoryAsyncSession, None]:
-        yield db_session
+        yield fake_db_session
 
     async def _override_redis() -> AsyncGenerator[_InMemoryAsyncRedis, None]:
         yield redis_client
@@ -415,3 +425,109 @@ class TestV1RiskAssessmentEndpointContract:
         body = resp.json()
         assert body["error_code"] == "V1_ADAPTER_VALIDATION_ERROR"
         assert body["context"]["field"] == "detection_event.context.source_ip"
+
+    async def test_rejects_missing_investigation_result_without_persisting(
+        self, v1_client: AsyncClient, fake_db_session: _InMemoryAsyncSession
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        del payload["investigation_result"]
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-no-inv-{uuid4()}"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["error_code"] == "INSUFFICIENT_EVIDENCE"
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]
+
+    async def test_rejects_null_investigation_result_without_persisting(
+        self, v1_client: AsyncClient, fake_db_session: _InMemoryAsyncSession
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        payload["investigation_result"] = None
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-null-inv-{uuid4()}"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["error_code"] == "INSUFFICIENT_EVIDENCE"
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]
+
+    async def test_rejects_empty_touched_endpoints_without_persisting(
+        self, v1_client: AsyncClient, fake_db_session: _InMemoryAsyncSession
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        payload["investigation_result"]["touched_endpoints_detail"] = []
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-empty-eps-{uuid4()}"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["error_code"] == "INSUFFICIENT_EVIDENCE"
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]
+
+    @pytest.mark.parametrize("bad_event_freq", [0, -1])
+    async def test_rejects_non_positive_event_frequency_without_persisting(
+        self,
+        v1_client: AsyncClient,
+        fake_db_session: _InMemoryAsyncSession,
+        bad_event_freq: int,
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        payload["investigation_result"]["telemetry"]["event_frequency"] = bad_event_freq
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-freq-{uuid4()}"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["error_code"] == "INSUFFICIENT_EVIDENCE"
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]
+
+    async def test_rejects_empty_evidence_summary_without_persisting(
+        self, v1_client: AsyncClient, fake_db_session: _InMemoryAsyncSession
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        payload["investigation_result"]["evidence_summary"] = {}
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-empty-evid-{uuid4()}"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["error_code"] == "INSUFFICIENT_EVIDENCE"
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]
+
+    async def test_rejects_omitted_endpoint_class_without_persisting(
+        self, v1_client: AsyncClient, fake_db_session: _InMemoryAsyncSession
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        del payload["investigation_result"]["telemetry"]["endpoint_class"]
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-no-epclass-{uuid4()}"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["error_code"] == "INSUFFICIENT_EVIDENCE"
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]

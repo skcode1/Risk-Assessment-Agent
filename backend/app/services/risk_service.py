@@ -17,7 +17,7 @@ import time
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import redis.asyncio as aioredis
 
@@ -29,8 +29,13 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.adapters import (
+    to_domain_detection,
+    to_domain_investigation,
+)
 from app.core.config import settings
 from app.core.exceptions import (
+    InsufficientEvidenceException,
     InvariantViolationException,
     PolicyNotFoundException,
 )
@@ -45,21 +50,11 @@ from app.domain.engine.invariants import (
 )
 from app.domain.engine.kernel import DeterministicRiskScoringKernel
 from app.domain.models.assessment import RiskAssessment
-from app.domain.models.detection import (
-    DetectionContext,
-    DetectionEvent,
-    DetectionMetrics,
-)
-from app.domain.models.enums import (
-    DetectionSeverity,
-    DetectionSourceType,
-    EndpointClass,
-    RiskCategory,
-)
+from app.domain.models.detection import DetectionEvent
+from app.domain.models.enums import EndpointClass, RiskCategory
 from app.domain.models.investigation import (
     InvestigationResult,
     InvestigationTelemetry,
-    TouchedEndpoint,
 )
 from app.domain.models.policy import (
     CategoryThresholdRange,
@@ -110,11 +105,25 @@ class RiskOrchestrationService:
         self,
         *,
         detection: DetectionEvent,
-        investigation: InvestigationResult,
+        investigation: InvestigationResult | None,
         policy_version: str | None = None,
     ) -> tuple[RiskAssessment, RiskAssessmentModel]:
         """Enrich, score, verify, and persist domain detection/investigation entities."""
         start_time = time.perf_counter()
+
+        try:
+            self.verifier.verify_investigation_evidence(investigation)
+        except InvariantViolationError as exc:
+            telemetry_metrics.guardrail_violations_counter.add(
+                1,
+                {"type": str(exc.rule_name)},
+            )
+            raise InsufficientEvidenceException(
+                message=exc.message,
+                context=exc.details,
+            ) from exc
+
+        assert investigation is not None
 
         with tracer.start_as_current_span(
             "risk_orchestration_service.assess_domain_risk"
@@ -164,6 +173,11 @@ class RiskOrchestrationService:
                     exc,
                     exc_info=True,
                 )
+                if exc.rule_name == "INSUFFICIENT_EVIDENCE":
+                    raise InsufficientEvidenceException(
+                        message=exc.message,
+                        context=exc.details,
+                    ) from exc
                 raise InvariantViolationException(
                     message=exc.message,
                     rule_name=exc.rule_name,
@@ -587,162 +601,45 @@ class RiskOrchestrationService:
         self,
         request: AssessmentCreateRequest,
     ) -> DetectionEvent:
-        """Map the request's detection event to a domain object."""
+        """Map a request's detection event strictly via the V1 boundary adapter."""
         raw_detection = request.detection_event
 
         if raw_detection is None:
             raise ValueError("detection_event is required to evaluate risk.")
 
-        if isinstance(raw_detection, Mapping):
-            data: dict[str, Any] = dict(raw_detection)
-        elif isinstance(raw_detection, BaseModel):
-            data = raw_detection.model_dump(mode="json")
+        if isinstance(raw_detection, BaseModel):
+            data: dict[str, Any] = raw_detection.model_dump(mode="python")
+        elif isinstance(raw_detection, Mapping):
+            data = dict(raw_detection)
         else:
             raise ValueError(
                 f"Unsupported detection_event type: {type(raw_detection).__name__}"
             )
 
-        metrics_data = data.get("metrics") or {}
-        context_data = data.get("context") or {}
-
-        event_id = data.get("event_id")
-        correlation_id = data.get("correlation_id")
-
-        try:
-            parsed_event_id = UUID(str(event_id)) if event_id else uuid4()
-            parsed_correlation_id = (
-                UUID(str(correlation_id)) if correlation_id else uuid4()
-            )
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid detection_event identifier: {exc}") from exc
-
-        metrics = DetectionMetrics(
-            confidence=Decimal(str(metrics_data.get("confidence", 90.0))),
-            fidelity=(
-                Decimal(str(metrics_data["fidelity"]))
-                if metrics_data.get("fidelity") is not None
-                else None
-            ),
-            rule_accuracy_hint=(
-                Decimal(str(metrics_data["rule_accuracy_hint"]))
-                if metrics_data.get("rule_accuracy_hint") is not None
-                else None
-            ),
-        )
-
-        context = DetectionContext(
-            rule_id=context_data.get("rule_id"),
-            rule_name=context_data.get("rule_name"),
-            technique_id=context_data.get("technique_id"),
-            source_ip=context_data.get("source_ip") or request.source_ip,
-            destination_ip=context_data.get("destination_ip"),
-            hostname=context_data.get("hostname"),
-            username=context_data.get("username"),
-            raw_payload=context_data.get("raw_payload") or {},
-        )
-
-        return DetectionEvent(
-            event_id=parsed_event_id,
-            correlation_id=parsed_correlation_id,
-            source_type=DetectionSourceType(str(data.get("source_type", "EDR"))),
-            severity=DetectionSeverity(str(data.get("severity", "HIGH"))),
-            metrics=metrics,
-            context=context,
-        )
+        return to_domain_detection(data, fallback_source_ip=request.source_ip)
 
     def _map_investigation_request_to_domain(
         self,
         request: AssessmentCreateRequest,
         event_id: UUID,
     ) -> InvestigationResult:
-        """Map the request's investigation telemetry to a domain object."""
+        """Map a request's investigation telemetry strictly without synthetic defaults."""
         raw_investigation = request.investigation_result
 
         if raw_investigation is None:
-            telemetry_data: dict[str, Any] = {}
-            touched_raw: list = []
-            is_mapping_shape = True
-        elif isinstance(raw_investigation, Mapping):
-            telemetry_data = raw_investigation.get("telemetry") or {}
-            touched_raw = raw_investigation.get("touched_endpoints_detail") or []
-            is_mapping_shape = True
-        elif isinstance(raw_investigation, BaseModel):
-            dumped = raw_investigation.model_dump(mode="json")
-            telemetry_data = dumped.get("telemetry") or {}
-            touched_raw = dumped.get("touched_endpoints_detail") or []
-            is_mapping_shape = True
-        else:
-            is_mapping_shape = False
-
-        if is_mapping_shape:
-            telemetry = InvestigationTelemetry(
-                event_frequency=int(telemetry_data.get("event_frequency", 1)),
-                endpoints_touched=int(telemetry_data.get("endpoints_touched", 1)),
-                endpoint_class=EndpointClass(
-                    telemetry_data.get(
-                        "endpoint_class",
-                        "DATABASE_SERVER",
-                    )
-                ),
-                historical_incident_count=int(
-                    telemetry_data.get(
-                        "historical_incident_count",
-                        0,
-                    )
-                ),
-                severity_hint=(
-                    Decimal(str(telemetry_data["severity_hint"]))
-                    if telemetry_data.get("severity_hint") is not None
-                    else None
-                ),
+            raise InsufficientEvidenceException(
+                message="investigation_result is required and cannot be omitted or null.",
+                context={"field": "investigation_result", "invalid_value": None},
             )
 
-            touched_endpoints = [
-                TouchedEndpoint(
-                    endpoint_id=endpoint.get(
-                        "endpoint_id",
-                        "SRV-DB-PROD-01",
-                    ),
-                    endpoint_class=EndpointClass(
-                        endpoint.get(
-                            "endpoint_class",
-                            "DATABASE_SERVER",
-                        )
-                    ),
-                    is_compromised=bool(endpoint.get("is_compromised", True)),
-                )
-                for endpoint in touched_raw
-            ]
-
+        if isinstance(raw_investigation, BaseModel):
+            data: dict[str, Any] = raw_investigation.model_dump(mode="python")
+        elif isinstance(raw_investigation, Mapping):
+            data = dict(raw_investigation)
         else:
             raise ValueError(
                 "Unsupported investigation_result type: "
                 f"{type(raw_investigation).__name__}"
             )
 
-        raw_detection = request.detection_event
-        if raw_detection is None:
-            correlation_id = uuid4()
-        elif isinstance(raw_detection, Mapping):
-            correlation_id = raw_detection.get("correlation_id")
-        elif isinstance(raw_detection, BaseModel):
-            correlation_id = raw_detection.model_dump(mode="json").get("correlation_id")
-        else:
-            correlation_id = getattr(raw_detection, "correlation_id", None)
-
-        if correlation_id is None:
-            correlation_id = uuid4()
-        elif not isinstance(correlation_id, UUID):
-            try:
-                correlation_id = UUID(str(correlation_id))
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Invalid investigation correlation_id: {exc}"
-                ) from exc
-
-        return InvestigationResult(
-            detection_event_id=event_id,
-            correlation_id=correlation_id,
-            telemetry=telemetry,
-            touched_endpoints=touched_endpoints,
-        )
+        return to_domain_investigation(data, expected_detection_event_id=event_id)

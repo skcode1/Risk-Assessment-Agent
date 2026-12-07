@@ -12,6 +12,7 @@ from uuid import UUID
 
 from app.domain.models.assessment import RiskAssessment, RiskComponents
 from app.domain.models.detection import DetectionEvent
+from app.domain.models.enums import EndpointClass
 from app.domain.models.investigation import InvestigationResult
 from app.domain.models.policy import RiskPolicy
 
@@ -205,10 +206,135 @@ class ScoringInvariantVerifier:
 
         self.enforce_non_null(policy.thresholds, "policy.thresholds")
 
+    def verify_investigation_evidence(
+        self, investigation: InvestigationResult | None
+    ) -> None:
+        """
+        Enforces strict investigation evidence sufficiency before scoring:
+          - Non-null InvestigationResult with InvestigationTelemetry
+          - Positive observed event count (`event_frequency >= 1`)
+          - Positive touched endpoint count (`endpoints_touched >= 1`)
+          - Explicitly supplied valid `EndpointClass`
+          - At least 1 concrete `TouchedEndpoint` with non-empty `endpoint_id`
+          - Non-empty `evidence_summary` artifacts
+        """
+        if investigation is None:
+            raise InvariantViolationError(
+                rule_name="INSUFFICIENT_EVIDENCE",
+                message="Investigation result is required and cannot be None.",
+                context={"field": "investigation"},
+            )
+
+        telemetry = getattr(investigation, "telemetry", None)
+        if telemetry is None:
+            raise InvariantViolationError(
+                rule_name="INSUFFICIENT_EVIDENCE",
+                message="Investigation telemetry is required and cannot be None.",
+                context={"field": "investigation.telemetry"},
+            )
+
+        if (
+            isinstance(telemetry.event_frequency, bool)
+            or not isinstance(telemetry.event_frequency, int)
+            or telemetry.event_frequency < 1
+        ):
+            raise InvariantViolationError(
+                rule_name="INSUFFICIENT_EVIDENCE",
+                message=(
+                    "Investigation must report at least 1 observed event "
+                    f"(event_frequency >= 1), got {telemetry.event_frequency!r}."
+                ),
+                context={
+                    "field": "investigation.telemetry.event_frequency",
+                    "invalid_value": telemetry.event_frequency,
+                },
+            )
+
+        if (
+            isinstance(telemetry.endpoints_touched, bool)
+            or not isinstance(telemetry.endpoints_touched, int)
+            or telemetry.endpoints_touched < 1
+        ):
+            raise InvariantViolationError(
+                rule_name="INSUFFICIENT_EVIDENCE",
+                message=(
+                    "Investigation must report at least 1 touched endpoint "
+                    f"(endpoints_touched >= 1), got {telemetry.endpoints_touched!r}."
+                ),
+                context={
+                    "field": "investigation.telemetry.endpoints_touched",
+                    "invalid_value": telemetry.endpoints_touched,
+                },
+            )
+
+        if not isinstance(telemetry.endpoint_class, EndpointClass):
+            raise InvariantViolationError(
+                rule_name="INSUFFICIENT_EVIDENCE",
+                message=(
+                    "Investigation telemetry must explicitly supply a valid EndpointClass, "
+                    f"got {telemetry.endpoint_class!r}."
+                ),
+                context={
+                    "field": "investigation.telemetry.endpoint_class",
+                    "invalid_value": repr(telemetry.endpoint_class),
+                },
+            )
+
+        if not investigation.touched_endpoints:
+            raise InvariantViolationError(
+                rule_name="INSUFFICIENT_EVIDENCE",
+                message="Investigation must include at least one concrete touched endpoint.",
+                context={
+                    "field": "investigation.touched_endpoints",
+                    "invalid_value": [],
+                },
+            )
+
+        for idx, endpoint in enumerate(investigation.touched_endpoints):
+            if not endpoint.endpoint_id or not str(endpoint.endpoint_id).strip():
+                raise InvariantViolationError(
+                    rule_name="INSUFFICIENT_EVIDENCE",
+                    message=(
+                        f"Touched endpoint at index {idx} must have a non-empty endpoint_id."
+                    ),
+                    context={
+                        "field": f"investigation.touched_endpoints[{idx}].endpoint_id"
+                    },
+                )
+            if not isinstance(endpoint.endpoint_class, EndpointClass):
+                raise InvariantViolationError(
+                    rule_name="INSUFFICIENT_EVIDENCE",
+                    message=(
+                        f"Touched endpoint at index {idx} must specify a valid EndpointClass."
+                    ),
+                    context={
+                        "field": f"investigation.touched_endpoints[{idx}].endpoint_class"
+                    },
+                )
+
+        if (
+            not isinstance(investigation.evidence_summary, Mapping)
+            or len(investigation.evidence_summary) < 1
+        ):
+            raise InvariantViolationError(
+                rule_name="INSUFFICIENT_EVIDENCE",
+                message=(
+                    "Investigation must include non-empty evidence_summary artifacts."
+                ),
+                context={
+                    "field": "investigation.evidence_summary",
+                    "invalid_value": (
+                        dict(investigation.evidence_summary)
+                        if isinstance(investigation.evidence_summary, Mapping)
+                        else repr(investigation.evidence_summary)
+                    ),
+                },
+            )
+
     def verify_inputs(
         self,
         detection: DetectionEvent,
-        investigation: InvestigationResult,
+        investigation: InvestigationResult | None,
         policy: RiskPolicy,
     ) -> None:
         """Pre-execution integrity verification on raw input telemetry entities."""
@@ -216,7 +342,10 @@ class ScoringInvariantVerifier:
         self.enforce_valid_uuid(detection.event_id, "detection.event_id")
         self.enforce_valid_uuid(detection.correlation_id, "detection.correlation_id")
 
-        self.enforce_non_null(investigation, "investigation")
+        if investigation is None:
+            self.verify_investigation_evidence(investigation)
+
+        assert investigation is not None
         self.enforce_valid_uuid(
             investigation.investigation_id, "investigation.investigation_id"
         )
@@ -234,6 +363,7 @@ class ScoringInvariantVerifier:
                 },
             )
 
+        self.verify_investigation_evidence(investigation)
         self.verify_policy_invariants(policy)
 
     def verify_assessment(self, assessment: RiskAssessment, policy: RiskPolicy) -> None:

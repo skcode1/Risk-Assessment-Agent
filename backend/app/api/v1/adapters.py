@@ -96,6 +96,7 @@ class V1AdapterValidationError(BaseAppException, ValueError):
         invalid_value: Any,
         expected: str,
         message: str | None = None,
+        error_code: str = "V1_ADAPTER_VALIDATION_ERROR",
     ) -> None:
         safe_value = _json_safe_value(invalid_value)
         resolved_message = (
@@ -104,7 +105,7 @@ class V1AdapterValidationError(BaseAppException, ValueError):
         )
         super().__init__(
             message=resolved_message,
-            error_code="V1_ADAPTER_VALIDATION_ERROR",
+            error_code=error_code,
             status_code=422,
             context={
                 "field": field,
@@ -117,6 +118,17 @@ class V1AdapterValidationError(BaseAppException, ValueError):
         self.expected = expected
 
 
+_EVIDENCE_GATE_LOC_FIELDS = {
+    "investigation_result",
+    "touched_endpoints_detail",
+    "evidence_summary",
+    "event_frequency",
+    "endpoints_touched",
+    "endpoint_class",
+    "telemetry",
+}
+
+
 def _from_pydantic_validation_error(
     exc: ValidationError, *, prefix: str
 ) -> V1AdapterValidationError:
@@ -127,11 +139,17 @@ def _from_pydantic_validation_error(
     field_path = f"{prefix}.{'.'.join(loc_parts)}" if loc_parts else prefix
     invalid_val = first.get("input")
     err_msg = str(first.get("msg") or "Schema validation failed.")
+    is_evidence_error = prefix == "investigation_result" and any(
+        part in _EVIDENCE_GATE_LOC_FIELDS for part in loc_parts
+    )
     return V1AdapterValidationError(
         field=field_path,
         invalid_value=invalid_val,
         expected=err_msg,
         message=f"Validation failed for '{field_path}': {err_msg}",
+        error_code="INSUFFICIENT_EVIDENCE"
+        if is_evidence_error
+        else "V1_ADAPTER_VALIDATION_ERROR",
     )
 
 
@@ -344,7 +362,7 @@ def to_domain_detection(
 
 
 def to_domain_investigation(
-    payload: V1InvestigationResult | Mapping[str, Any],
+    payload: V1InvestigationResult | Mapping[str, Any] | None,
     *,
     expected_detection_event_id: UUID | None = None,
     expected_correlation_id: UUID | None = None,
@@ -352,10 +370,24 @@ def to_domain_investigation(
     """
     Adapt a V1 investigation payload into an immutable domain `InvestigationResult`.
 
-    Preserves exact endpoint classifications, event frequencies, touched-endpoint
-    details, and telemetry metrics without injecting synthetic defaults. Validates
-    optional finding confidence/certainty values via `normalize_confidence`.
+    Enforces strict investigation evidence sufficiency without injecting synthetic
+    defaults: requires non-null payload, positive observed event count
+    (`event_frequency >= 1`), positive `endpoints_touched >= 1`, at least one
+    concrete `TouchedEndpoint`, valid `EndpointClass`, and non-empty
+    `evidence_summary`. Validates optional finding confidence/certainty values
+    via `normalize_confidence`.
     """
+    if payload is None:
+        raise V1AdapterValidationError(
+            field="investigation_result",
+            invalid_value=None,
+            expected=(
+                "non-null V1InvestigationResult with event_frequency >= 1, "
+                "non-empty touched_endpoints_detail, and non-empty evidence_summary"
+            ),
+            error_code="INSUFFICIENT_EVIDENCE",
+        )
+
     if isinstance(payload, Mapping):
         try:
             validated = V1InvestigationResult.model_validate(payload)
@@ -370,6 +402,39 @@ def to_domain_investigation(
             field="investigation_result",
             invalid_value=type(payload).__name__,
             expected="V1InvestigationResult or mapping",
+            error_code="INSUFFICIENT_EVIDENCE",
+        )
+
+    if validated.telemetry.event_frequency < 1:
+        raise V1AdapterValidationError(
+            field="investigation_result.telemetry.event_frequency",
+            invalid_value=validated.telemetry.event_frequency,
+            expected="integer >= 1 (at least one observed event required)",
+            error_code="INSUFFICIENT_EVIDENCE",
+        )
+
+    if validated.telemetry.endpoints_touched < 1:
+        raise V1AdapterValidationError(
+            field="investigation_result.telemetry.endpoints_touched",
+            invalid_value=validated.telemetry.endpoints_touched,
+            expected="integer >= 1 (at least one touched endpoint required)",
+            error_code="INSUFFICIENT_EVIDENCE",
+        )
+
+    if not validated.touched_endpoints_detail:
+        raise V1AdapterValidationError(
+            field="investigation_result.touched_endpoints_detail",
+            invalid_value=[],
+            expected="non-empty list containing at least one touched endpoint",
+            error_code="INSUFFICIENT_EVIDENCE",
+        )
+
+    if not validated.evidence_summary:
+        raise V1AdapterValidationError(
+            field="investigation_result.evidence_summary",
+            invalid_value=validated.evidence_summary,
+            expected="non-empty evidence_summary dictionary with investigation artifacts",
+            error_code="INSUFFICIENT_EVIDENCE",
         )
 
     if (
