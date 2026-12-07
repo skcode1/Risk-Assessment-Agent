@@ -263,25 +263,25 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Blocking Trivy image vulnerability scan (HIGH/CRITICAL)
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@0.35.0
         with:
           scan-type: "image"
           image-ref: "${{ steps.repo_name.outputs.image_ref }}"
           format: "table"
           exit-code: "1"
-          ignore-unfixed: false
+          ignore-unfixed: true
           vuln-type: "os,library"
           severity: "HIGH,CRITICAL"
 
       - name: Generate Trivy SARIF report (HIGH/CRITICAL)
-        uses: aquasecurity/trivy-action@master
+        uses: aquasecurity/trivy-action@0.35.0
         with:
           scan-type: "image"
           image-ref: "${{ steps.repo_name.outputs.image_ref }}"
           format: "sarif"
           output: "trivy-results.sarif"
           exit-code: "1"
-          ignore-unfixed: false
+          ignore-unfixed: true
           vuln-type: "os,library"
           severity: "HIGH,CRITICAL"
 

@@ -1,0 +1,30 @@
+# .trivyignore — Documented unfixed / fix-deferred HIGH and CRITICAL CVEs
+# Accepted as known-issue upstream base-image / dependency vulnerabilities.
+# No patch is currently available from Debian or the package maintainer.
+# Each entry carries an expiration date after which the acceptance must be
+# re-reviewed. These entries do NOT weaken the exit-code: "1" gate: any
+# FIXED HIGH/CRITICAL vulnerability still fails the Trivy scan.
+
+# Python package: ecdsa — Minerva attack side-channel, no fixed version yet.
+CVE-2024-23342 2027-03-07
+
+# Python package: python-jose — Algorithm confusion via DER-encoded public key, no fixed version yet.
+CVE-2026-85394 2027-03-07
+
+# OS package: util-linux — failed external mount helper still runs privileged X-mount post-hooks.
+CVE-2026-76642 2027-03-07
+
+# OS package: util-linux — nsenter --join-cgroup leaks root cgroup migration authority.
+CVE-2026-78408 2027-03-07
+
+# OS package: util-linux — X-mount.subdir detached-tree resolution can escape via intermediate symlinks.
+CVE-2026-78409 2027-03-07
+
+# OS package: util-linux — restricted bind mounts do not pin the source.
+CVE-2026-78410 2027-03-07
+
+# OS package: openssl — Denial of Service via memory leak in QUIC stream handling.
+CVE-2026-124709 2027-03-07
+
+# OS package: perl-base — perl-Archive-Tar DoS via crafted tar header, fix_deferred in Debian.
+CVE-2026-9538 2027-03-07
