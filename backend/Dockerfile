@@ -6,15 +6,18 @@ FROM python:3.12-slim AS builder
 
 WORKDIR /app
 
-# Install build dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    gcc \
-    libpq-dev \
+# Install OS security patches and build dependencies
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
+        gcc \
+        libpq-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies
+# Upgrade packaging toolchain before installing pinned runtime dependencies
 COPY backend/app/requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+RUN pip install --no-cache-dir --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.45.1" \
+    && pip install --no-cache-dir --user -r requirements.txt
 
 # Runtime stage
 FROM python:3.12-slim AS runtime
@@ -24,10 +27,13 @@ RUN groupadd -r appuser && useradd -r -g appuser appuser
 
 WORKDIR /app
 
-# Install runtime dependencies only
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    libpq5 \
-    && rm -rf /var/lib/apt/lists/*
+# Apply OS security patches, install runtime libpq5 only, and patch base site-packages toolchain
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
+        libpq5 \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.45.1"
 
 # Copy Python dependencies from builder
 COPY --from=builder /root/.local /home/appuser/.local
@@ -36,7 +42,7 @@ COPY --from=builder /root/.local /home/appuser/.local
 COPY backend/app ./app
 
 # Set ownership
-RUN chown -R appuser:appuser /app
+RUN chown -R appuser:appuser /app /home/appuser/.local
 
 # Switch to non-root user
 USER appuser
