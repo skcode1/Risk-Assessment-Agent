@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 
 # Secret and algorithm configuration for testing token generation
 from app.core.config import settings
+from app.core.database import verify_database_connection
 from app.domain.models.enums import RiskCategory
 from app.main import app
 
@@ -87,6 +88,15 @@ def sample_policy_payload() -> dict[str, object]:
     }
 
 
+@pytest_asyncio.fixture
+async def require_live_postgres() -> None:
+    """Skip DB-backed RBAC tests cleanly when no local/CI PostgreSQL server is running."""
+    if not await verify_database_connection():
+        pytest.skip(
+            "PostgreSQL unavailable (configure DATABASE_URL or start PostgreSQL on port 5432)"
+        )
+
+
 @pytest.mark.asyncio
 class TestAuthenticationAndTokenValidation:
     """Verifies baseline authentication requirements across protected risk endpoints."""
@@ -111,7 +121,7 @@ class TestRiskAssessmentAccessPermissions:
     """Verifies fine-grained role scopes on reading and triggering risk assessments."""
 
     async def test_tier1_analyst_can_read_assessment(
-        self, security_client: AsyncClient
+        self, security_client: AsyncClient, require_live_postgres: None
     ) -> None:
         """Verifies read privileges for Tier 1 analysts with assessments:read scope."""
         token = create_mock_jwt_token(
@@ -176,6 +186,7 @@ class TestPolicyGovernancePermissions:
         self,
         security_client: AsyncClient,
         sample_policy_payload: dict[str, object],
+        require_live_postgres: None,
     ) -> None:
         """Ensures Security Administrators with policies:admin scope can register new policies."""
         token = create_mock_jwt_token(
@@ -237,6 +248,7 @@ class TestAnalystOverrideGovernance:
     async def test_lead_analyst_can_override_assessment_with_audit_trail(
         self,
         security_client: AsyncClient,
+        require_live_postgres: None,
     ) -> None:
         """
         Verifies that only Lead Analysts or Admins can submit score overrides,

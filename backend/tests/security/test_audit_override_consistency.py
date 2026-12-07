@@ -5,7 +5,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import func, select
 
-from app.core.database import async_session_factory
+from app.core.database import async_session_factory, verify_database_connection
 from app.db.models.assessment import RiskAssessmentModel
 from app.db.models.audit import AuditLogModel
 from app.db.models.detection import DetectionModel
@@ -65,6 +65,10 @@ class TestAuditOverrideConsistency:
         self, security_client: AsyncClient
     ):
         """A valid override commits both the assessment override fields and the audit log entry."""
+        if not await verify_database_connection():
+            pytest.skip(
+                "PostgreSQL unavailable (configure DATABASE_URL or start PostgreSQL on port 5432)"
+            )
         async with async_session_factory() as session:
             assessment_id = await self._setup_seeded_assessment(session)
 
@@ -141,6 +145,10 @@ class TestAuditOverrideConsistency:
         self, security_client: AsyncClient
     ):
         """A rejected override rolls back cleanly, leaving original score intact and no orphan audit entries."""
+        if not await verify_database_connection():
+            pytest.skip(
+                "PostgreSQL unavailable (configure DATABASE_URL or start PostgreSQL on port 5432)"
+            )
         async with async_session_factory() as session:
             assessment_id = await self._setup_seeded_assessment(session)
 
