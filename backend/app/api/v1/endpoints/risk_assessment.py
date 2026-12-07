@@ -8,7 +8,7 @@ analyst score override workflows, and host containment triggers with strict RBAC
 
 import logging
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated
 
 import redis.asyncio as aioredis
 from fastapi import (
@@ -26,11 +26,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.adapters import (
     V1AdapterValidationError,
     V1ContainmentActionRequest,
+    V1ContainmentActionResponse,
     V1RiskAssessmentOverrideRequest,
     V1RiskAssessmentRequest,
     V1RiskAssessmentResponse,
     to_domain_detection,
     to_domain_investigation,
+    to_v1_containment_response,
     to_v1_risk_response,
 )
 from app.api.v1.schemas import StrictExternalId, StrictUUID
@@ -264,8 +266,14 @@ async def override_risk_assessment(
 
 @router.post(
     "/{assessment_id}/actions/contain",
+    response_model=V1ContainmentActionResponse,
     status_code=status.HTTP_202_ACCEPTED,
-    summary="Trigger Endpoint Containment Action",
+    summary="Queue Containment Handoff Request",
+    description=(
+        "Acknowledge and queue a containment handoff request (does not execute "
+        "enforcement synchronously). Records queued handoff metadata and an immutable "
+        "audit log entry for downstream SOAR/enforcement orchestration outside the V1 request lifecycle."
+    ),
 )
 async def trigger_containment_action(
     assessment_id: Annotated[
@@ -280,10 +288,13 @@ async def trigger_containment_action(
             require_roles("ROLE_SOC_ANALYST_L2", "ROLE_SOC_LEAD", "ROLE_SECURITY_ADMIN")
         ),
     ],
-) -> dict[str, Any]:
-    """Triggers automated containment workflows strictly within the caller's tenant."""
+) -> V1ContainmentActionResponse:
+    """
+    Acknowledge and record an asynchronous containment handoff strictly within
+    the caller's tenant. Does not execute enforcement actions synchronously.
+    """
     repo = AssessmentRepository(db)
-    queued = await repo.trigger_containment(
+    queued = await repo.queue_containment_handoff(
         assessment_id,
         tenant_id=claims.tenant_id,
         action=payload.action,
@@ -294,11 +305,11 @@ async def trigger_containment_action(
     )
     if queued is None:
         logger.warning(
-            "Containment denied/not found: assessment_id=%s tenant_id=%s actor=%s",
+            "Containment handoff denied/not found: assessment_id=%s tenant_id=%s actor=%s",
             assessment_id,
             claims.tenant_id,
             claims.sub,
         )
         raise AssessmentNotFoundException(assessment_id=str(assessment_id))
 
-    return queued
+    return to_v1_containment_response(queued)

@@ -11,7 +11,7 @@ import logging
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -128,7 +128,7 @@ class AssessmentRepository:
         await self.db.refresh(record)
         return record
 
-    async def trigger_containment(
+    async def queue_containment_handoff(
         self,
         assessment_id: UUID,
         tenant_id: str,
@@ -140,7 +140,12 @@ class AssessmentRepository:
         ticket_reference: str | None = None,
     ) -> dict[str, Any] | None:
         """
-        Queue a containment handoff strictly for an assessment owned by `tenant_id`.
+        Record and queue a containment handoff request strictly for an assessment
+        owned by `tenant_id`.
+
+        Does NOT execute synchronous firewall/host/EDR/IAM enforcement; persists
+        queued handoff metadata (`QUEUED_FOR_CONTAINMENT`) and appends an immutable
+        `CONTAINMENT_HANDOFF_QUEUED` audit entry with `enforcement_executed=False`.
         Returns None if the assessment does not exist within `tenant_id`.
         """
         scoped_tenant = _require_tenant_id(tenant_id)
@@ -148,25 +153,81 @@ class AssessmentRepository:
         if record is None:
             return None
 
+        queue_reference_id = uuid4()
+        queued_at = datetime.now(UTC)
+        previous_status = record.containment_status
+
+        record.containment_status = "QUEUED_FOR_CONTAINMENT"
+        record.containment_queue_reference_id = queue_reference_id
+        record.containment_action_type = action
+        record.containment_justification = reason
+        record.containment_requested_by = actor
+        record.containment_queued_at = queued_at
+
         audit_log = AuditLogModel(
             tenant_id=scoped_tenant,
             assessment_id=record.assessment_id,
-            action="CONTAINMENT_ACTION_QUEUED",
+            action="CONTAINMENT_HANDOFF_QUEUED",
             actor=actor,
-            details={
-                "action": action,
-                "target_host": target_host,
-                "reason": reason,
-                "ticket_reference": ticket_reference,
+            before_snapshot={"containment_status": previous_status},
+            after_snapshot={
+                "containment_status": "QUEUED_FOR_CONTAINMENT",
+                "queue_reference_id": str(queue_reference_id),
+                "action_type": action,
+                "enforcement_executed": False,
+                "execution_mode": "ASYNC_HANDOFF_ONLY",
             },
-            timestamp=datetime.now(UTC),
+            details={
+                "queue_reference_id": str(queue_reference_id),
+                "action_type": action,
+                "target_host": target_host,
+                "justification": reason,
+                "requested_by": actor,
+                "ticket_reference": ticket_reference,
+                "queued_at": queued_at.isoformat(),
+                "enforcement_executed": False,
+                "execution_mode": "ASYNC_HANDOFF_ONLY",
+            },
+            timestamp=queued_at,
         )
         self.db.add(audit_log)
         await self.db.flush()
 
         return {
-            "assessment_id": str(record.assessment_id),
-            "action": action,
-            "status": "QUEUED",
-            "initiated_by": actor,
+            "assessment_id": record.assessment_id,
+            "tenant_id": scoped_tenant,
+            "queue_reference_id": queue_reference_id,
+            "action_type": action,
+            "status": "QUEUED_FOR_CONTAINMENT",
+            "enforcement_executed": False,
+            "execution_mode": "ASYNC_HANDOFF_ONLY",
+            "queued_at": queued_at,
+            "message": (
+                f"Containment handoff request ({action}) has been recorded with "
+                f"queue_reference_id={queue_reference_id} and queued for downstream "
+                "SOAR/enforcement orchestration. No containment enforcement was "
+                "executed synchronously in the V1 API path."
+            ),
         }
+
+    async def trigger_containment(
+        self,
+        assessment_id: UUID,
+        tenant_id: str,
+        *,
+        action: str,
+        actor: str,
+        target_host: str | None = None,
+        reason: str | None = None,
+        ticket_reference: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Backward-compatible alias delegating to `queue_containment_handoff`."""
+        return await self.queue_containment_handoff(
+            assessment_id,
+            tenant_id,
+            action=action,
+            actor=actor,
+            target_host=target_host,
+            reason=reason,
+            ticket_reference=ticket_reference,
+        )

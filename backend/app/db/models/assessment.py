@@ -162,6 +162,38 @@ class RiskAssessmentModel(Base):
         nullable=True,
     )
 
+    # Asynchronous containment handoff metadata (V1 records handoff only; never executes synchronously)
+    containment_status: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        index=True,
+    )
+
+    containment_queue_reference_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        nullable=True,
+    )
+
+    containment_action_type: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+    )
+
+    containment_justification: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    containment_requested_by: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+    )
+
+    containment_queued_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
     # Temporal tracking
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

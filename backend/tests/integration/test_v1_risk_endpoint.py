@@ -13,7 +13,7 @@ import json
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from typing import Any, Self
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
@@ -24,6 +24,7 @@ from app.core.config import settings
 from app.core.database import get_db_session
 from app.core.redis import get_redis_client
 from app.db.models.assessment import RiskAssessmentModel
+from app.db.models.audit import AuditLogModel
 from app.db.models.policy import PolicyModel
 from app.domain.models.enums import (
     DetectionSeverity,
@@ -644,7 +645,7 @@ class TestV1RiskAssessmentEndpointContract:
         assert contain_resp.status_code == 422
 
     async def test_rejects_strict_override_and_containment_violations_with_422(
-        self, v1_client: AsyncClient
+        self, v1_client: AsyncClient, fake_db_session: _InMemoryAsyncSession
     ) -> None:
         create_resp = await v1_client.post(
             "/v1/risk-assessments",
@@ -672,10 +673,40 @@ class TestV1RiskAssessmentEndpointContract:
 
         good_contain = await v1_client.post(
             f"/v1/risk-assessments/{valid_id}/actions/contain",
-            json={"action": "ISOLATE_HOST", "target_host": "srv-db-01.corp.internal"},
+            json={
+                "action": "ISOLATE_HOST",
+                "target_host": "srv-db-01.corp.internal",
+                "reason": "Credential dumping detected on database host.",
+            },
         )
         assert good_contain.status_code == 202
-        assert good_contain.json()["action"] == "ISOLATE_HOST"
+        body = good_contain.json()
+        assert body["assessment_id"] == valid_id
+        assert body["tenant_id"] == "tenant-default"
+        assert body["action_type"] == "ISOLATE_HOST"
+        assert body["status"] == "QUEUED_FOR_CONTAINMENT"
+        assert body["enforcement_executed"] is False
+        assert body["execution_mode"] == "ASYNC_HANDOFF_ONLY"
+        assert UUID(body["queue_reference_id"])
+        assert body["queued_at"]
+        assert "queued" in body["message"].lower()
+        assert "no containment enforcement" in body["message"].lower()
+
+        assessment_row = next(
+            o for o in fake_db_session.added if isinstance(o, RiskAssessmentModel)
+        )
+        assert assessment_row.containment_status == "QUEUED_FOR_CONTAINMENT"
+        assert (
+            str(assessment_row.containment_queue_reference_id)
+            == (body["queue_reference_id"])
+        )
+
+        audit_row = next(
+            o for o in fake_db_session.added if isinstance(o, AuditLogModel)
+        )
+        assert audit_row.action == "CONTAINMENT_HANDOFF_QUEUED"
+        assert audit_row.details["enforcement_executed"] is False
+        assert audit_row.details["execution_mode"] == "ASYNC_HANDOFF_ONLY"
 
     async def test_rejects_oversized_http_payload_with_413(
         self, v1_client: AsyncClient, fake_db_session: _InMemoryAsyncSession

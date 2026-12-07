@@ -39,6 +39,7 @@ from pydantic import ValidationError
 from app.api.v1.schemas import (
     V1AppliedPolicySummary,
     V1ContainmentActionRequest,
+    V1ContainmentActionResponse,
     V1DetectionContext,
     V1DetectionEvent,
     V1DetectionMetrics,
@@ -604,10 +605,77 @@ def to_v1_risk_response(
     )
 
 
+def to_v1_containment_response(
+    handoff: Mapping[str, Any],
+) -> V1ContainmentActionResponse:
+    """
+    Adapt a persisted containment handoff record into the strict queued-acknowledgment
+    `V1ContainmentActionResponse` contract.
+
+    Guarantees `status="QUEUED_FOR_CONTAINMENT"`, `enforcement_executed=False`, and
+    `execution_mode="ASYNC_HANDOFF_ONLY"`.
+    """
+    if not isinstance(handoff, Mapping):
+        raise V1AdapterValidationError(
+            field="containment_handoff",
+            invalid_value=type(handoff).__name__,
+            expected="mapping representing queued containment handoff",
+        )
+
+    queued_at_raw = handoff.get("queued_at")
+    if isinstance(queued_at_raw, str):
+        queued_at = datetime.fromisoformat(queued_at_raw)
+    elif isinstance(queued_at_raw, datetime):
+        queued_at = queued_at_raw
+    else:
+        raise V1AdapterValidationError(
+            field="containment_handoff.queued_at",
+            invalid_value=queued_at_raw,
+            expected="UTC datetime or ISO-8601 timestamp",
+        )
+
+    if queued_at.tzinfo is None:
+        queued_at = queued_at.replace(tzinfo=UTC)
+    else:
+        queued_at = queued_at.astimezone(UTC)
+
+    action_type = str(handoff.get("action_type") or "")
+    queue_ref = handoff.get("queue_reference_id")
+    message = handoff.get("message") or (
+        f"Containment handoff request ({action_type}) has been recorded with "
+        f"queue_reference_id={queue_ref} and queued for downstream SOAR/enforcement "
+        "orchestration. No enforcement action was executed synchronously in the V1 API path."
+    )
+
+    try:
+        return V1ContainmentActionResponse(
+            assessment_id=handoff["assessment_id"],
+            tenant_id=handoff["tenant_id"],
+            queue_reference_id=handoff["queue_reference_id"],
+            action_type=action_type,
+            status="QUEUED_FOR_CONTAINMENT",
+            enforcement_executed=False,
+            execution_mode="ASYNC_HANDOFF_ONLY",
+            queued_at=queued_at,
+            message=message,
+        )
+    except (KeyError, ValidationError) as exc:
+        if isinstance(exc, ValidationError):
+            raise _from_pydantic_validation_error(
+                exc, prefix="containment_handoff"
+            ) from exc
+        raise V1AdapterValidationError(
+            field=f"containment_handoff.{exc.args[0]}",
+            invalid_value=None,
+            expected="required containment handoff field",
+        ) from exc
+
+
 __all__ = [
     "V1AdapterValidationError",
     "V1AppliedPolicySummary",
     "V1ContainmentActionRequest",
+    "V1ContainmentActionResponse",
     "V1DetectionContext",
     "V1DetectionEvent",
     "V1DetectionMetrics",
@@ -621,5 +689,6 @@ __all__ = [
     "normalize_confidence",
     "to_domain_detection",
     "to_domain_investigation",
+    "to_v1_containment_response",
     "to_v1_risk_response",
 ]

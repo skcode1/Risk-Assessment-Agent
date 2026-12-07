@@ -181,6 +181,21 @@ class AssessmentDetailResponse(AssessmentResponse):
                 if record.overridden_at
                 else None,
             }
+        if record.containment_status is not None:
+            metadata["containment_handoff"] = {
+                "status": record.containment_status,
+                "queue_reference_id": str(record.containment_queue_reference_id)
+                if record.containment_queue_reference_id
+                else None,
+                "action_type": record.containment_action_type,
+                "justification": record.containment_justification,
+                "requested_by": record.containment_requested_by,
+                "queued_at": record.containment_queued_at.isoformat()
+                if record.containment_queued_at
+                else None,
+                "enforcement_executed": False,
+                "execution_mode": "ASYNC_HANDOFF_ONLY",
+            }
 
         return cls(
             assessment_id=record.assessment_id,

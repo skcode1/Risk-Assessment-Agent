@@ -46,9 +46,7 @@ def upgrade() -> None:
         sa.Column("tenant_id", sa.String(length=128), nullable=True),
     )
     op.create_index("ix_policies_tenant_id", "policies", ["tenant_id"])
-    op.create_index(
-        "ix_policies_tenant_active", "policies", ["tenant_id", "is_active"]
-    )
+    op.create_index("ix_policies_tenant_active", "policies", ["tenant_id", "is_active"])
 
 
 def downgrade() -> None:

@@ -972,27 +972,49 @@ class V1RiskAssessmentOverrideRequest(BaseModel):
 
 
 class V1ContainmentActionRequest(BaseModel):
-    """Strict V1 schema for endpoint containment handoffs."""
+    """
+    Strict V1 request contract for recording an asynchronous containment handoff.
+
+    V1 is strictly a risk assessment and handoff control plane: submitting this
+    request records an audit trail entry and returns a queued acknowledgment for
+    downstream SOAR/enforcement orchestrators. Actual enforcement (host isolation,
+    firewall blocking, EDR quarantine, or session revocation) is NEVER executed
+    synchronously during the V1 HTTP request lifecycle.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     action: Annotated[
         StrictExternalId,
-        Field(..., description="Containment action identifier (e.g. ISOLATE_HOST)."),
+        Field(
+            ...,
+            description=(
+                "Requested downstream containment action identifier "
+                "(e.g. ISOLATE_HOST, BLOCK_IP, REVOKE_SESSION). Recorded for "
+                "asynchronous SOAR handoff only; not executed in V1."
+            ),
+        ),
     ]
     target_host: Annotated[
         StrictHostname | None,
-        Field(default=None, description="Optional RFC-1123 target hostname."),
+        Field(
+            default=None,
+            description="Optional RFC-1123 target hostname included in the downstream handoff payload.",
+        ),
     ]
     reason: Annotated[
         str | None,
         Field(
-            default=None, description="Optional containment rationale (1..2000 chars)."
+            default=None,
+            description="Optional analyst justification/rationale for the queued handoff (1..2000 chars).",
         ),
     ]
     ticket_reference: Annotated[
         StrictExternalId | None,
-        Field(default=None, description="Optional SOC ticket reference identifier."),
+        Field(
+            default=None,
+            description="Optional SOC ticket or case reference identifier.",
+        ),
     ]
 
     @field_validator("reason", mode="before")
@@ -1003,6 +1025,110 @@ class V1ContainmentActionRequest(BaseModel):
         return validate_clean_text(
             v, field_name="reason", min_length=1, max_length=MAX_FREE_TEXT_LENGTH
         )
+
+
+class V1ContainmentActionResponse(BaseModel):
+    """
+    Strict V1 queued-acknowledgment contract returned by
+    POST /v1/risk-assessments/{assessment_id}/actions/contain.
+
+    Explicitly signals that V1 operates strictly as a handoff control plane:
+    `status` is fixed to `QUEUED_FOR_CONTAINMENT`, `enforcement_executed` is
+    fixed to `False`, and `execution_mode` is fixed to `ASYNC_HANDOFF_ONLY`.
+    Actual enforcement occurs asynchronously in external downstream responders
+    outside the V1 API request lifecycle.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    assessment_id: Annotated[
+        UUID,
+        Field(..., description="UUID of the tenant-scoped risk assessment."),
+    ]
+    tenant_id: Annotated[
+        str,
+        Field(
+            ...,
+            min_length=1,
+            max_length=MAX_ID_LENGTH,
+            description="Authenticated tenant identifier owning the assessment and handoff.",
+        ),
+    ]
+    queue_reference_id: Annotated[
+        UUID,
+        Field(
+            ...,
+            description="Unique tracking UUID for the recorded queued containment handoff.",
+        ),
+    ]
+    action_type: Annotated[
+        StrictExternalId,
+        Field(
+            ...,
+            description=(
+                "Requested downstream containment action type (e.g. ISOLATE_HOST, "
+                "BLOCK_IP, REVOKE_SESSION) queued for external orchestration."
+            ),
+        ),
+    ]
+    status: Annotated[
+        Literal["QUEUED_FOR_CONTAINMENT"],
+        Field(
+            default="QUEUED_FOR_CONTAINMENT",
+            description=(
+                "Immutable queued acknowledgment state. V1 never marks an action "
+                "as CONTAINED or EXECUTED because enforcement happens asynchronously "
+                "outside the V1 request lifecycle."
+            ),
+        ),
+    ] = "QUEUED_FOR_CONTAINMENT"
+    enforcement_executed: Annotated[
+        Literal[False],
+        Field(
+            default=False,
+            description=(
+                "Always False in V1: confirms zero synchronous enforcement "
+                "(firewall blocks, host isolation, EDR quarantine, or IAM revocation) "
+                "was executed by this API endpoint."
+            ),
+        ),
+    ] = False
+    execution_mode: Annotated[
+        Literal["ASYNC_HANDOFF_ONLY"],
+        Field(
+            default="ASYNC_HANDOFF_ONLY",
+            description=(
+                "Always ASYNC_HANDOFF_ONLY: denotes that V1 only records and "
+                "acknowledges the handoff for external downstream responders."
+            ),
+        ),
+    ] = "ASYNC_HANDOFF_ONLY"
+    queued_at: Annotated[
+        datetime,
+        Field(
+            ...,
+            description="Timezone-aware UTC ISO-8601 timestamp when the handoff was queued.",
+        ),
+    ]
+    message: Annotated[
+        str,
+        Field(
+            ...,
+            min_length=1,
+            max_length=MAX_FREE_TEXT_LENGTH,
+            description=(
+                "Human-readable acknowledgment clarifying the request has been queued "
+                "for downstream SOAR/enforcement orchestration and was NOT executed in V1."
+            ),
+        ),
+    ]
+
+    @field_validator("queued_at")
+    @classmethod
+    def ensure_utc(cls, v: datetime) -> datetime:
+        if v.tzinfo is None:
+            return v.replace(tzinfo=UTC)
+        return v.astimezone(UTC)
 
 
 class V1RiskComponents(BaseModel):

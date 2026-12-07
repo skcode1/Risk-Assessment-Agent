@@ -638,6 +638,7 @@ class TestTenantIsolationAndRBAC:
         )
         assert target_row.override_score is None
         assert target_row.overridden_by is None
+        assert target_row.containment_status is None
         assert len(isolated_db.audit_logs) == audit_count_before
 
     async def test_intra_tenant_rbac_roles_enforced(
@@ -738,12 +739,32 @@ class TestTenantIsolationAndRBAC:
             headers={"Authorization": f"Bearer {admin_alpha}"},
         )
         assert admin_con.status_code == 202
-        assert admin_con.json()["assessment_id"] == alpha_id
+        con_json = admin_con.json()
+        assert con_json["assessment_id"] == alpha_id
+        assert con_json["tenant_id"] == "tenant_alpha"
+        assert con_json["action_type"] == "ISOLATE_HOST"
+        assert con_json["status"] == "QUEUED_FOR_CONTAINMENT"
+        assert con_json["enforcement_executed"] is False
+        assert con_json["execution_mode"] == "ASYNC_HANDOFF_ONLY"
+        assert "queued" in con_json["message"].lower()
+
+        target_row = next(
+            a for a in isolated_db.assessments if str(a.assessment_id) == alpha_id
+        )
+        assert target_row.containment_status == "QUEUED_FOR_CONTAINMENT"
+        assert target_row.containment_action_type == "ISOLATE_HOST"
 
         # Audit logs recorded under tenant_alpha
         actions = [log.action for log in isolated_db.audit_logs]
         assert "ANALYST_SCORE_OVERRIDE" in actions
-        assert "CONTAINMENT_ACTION_QUEUED" in actions
+        assert "CONTAINMENT_HANDOFF_QUEUED" in actions
+        contain_audit = next(
+            log
+            for log in isolated_db.audit_logs
+            if log.action == "CONTAINMENT_HANDOFF_QUEUED"
+        )
+        assert contain_audit.details["enforcement_executed"] is False
+        assert contain_audit.details["execution_mode"] == "ASYNC_HANDOFF_ONLY"
         assert all(log.tenant_id == "tenant_alpha" for log in isolated_db.audit_logs)
 
     async def test_cross_tenant_policy_and_investigation_isolation(
