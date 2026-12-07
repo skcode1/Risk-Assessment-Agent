@@ -15,9 +15,10 @@ import json
 import logging
 import time
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import redis.asyncio as aioredis
 
@@ -41,6 +42,7 @@ from app.core.exceptions import (
 )
 from app.core.telemetry import get_tracer, telemetry_metrics
 from app.db.models.assessment import RiskAssessmentModel
+from app.db.models.audit import AuditLogModel
 from app.db.models.detection import DetectionModel
 from app.db.models.investigation import InvestigationModel
 from app.db.models.policy import PolicyModel
@@ -108,6 +110,7 @@ class RiskOrchestrationService:
         investigation: InvestigationResult | None,
         tenant_id: str,
         policy_version: str | None = None,
+        actor_identifier: str | None = None,
     ) -> tuple[RiskAssessment, RiskAssessmentModel]:
         """Enrich, score, verify, and persist domain detection/investigation entities."""
         if not isinstance(tenant_id, str) or not tenant_id.strip():
@@ -197,6 +200,7 @@ class RiskOrchestrationService:
                 assessment_domain=assessment_domain,
                 policy_model=policy_model,
                 tenant_id=scoped_tenant,
+                actor_identifier=actor_identifier or "system:risk-engine",
             )
 
             duration_ms = (time.perf_counter() - start_time) * 1000.0
@@ -543,6 +547,7 @@ class RiskOrchestrationService:
         policy_model: PolicyModel,
         *,
         tenant_id: str,
+        actor_identifier: str = "system:risk-engine",
     ) -> RiskAssessmentModel:
         """
         Add all records to the current transaction and flush them.
@@ -624,6 +629,31 @@ class RiskOrchestrationService:
             ]
         )
 
+        await self.db.flush()
+
+        creation_audit = AuditLogModel(
+            tenant_id=tenant_id,
+            actor=actor_identifier,
+            action="RISK_ASSESSMENT_CREATED",
+            assessment_id=assessment_model.assessment_id,
+            correlation_id=uuid4(),
+            before_snapshot={},
+            after_snapshot={
+                "risk_score": float(assessment_domain.risk_score),
+                "rating": assessment_domain.rating.value,
+                "policy_version": assessment_domain.applied_policy.version,
+            },
+            details={
+                "assessment_id": str(assessment_model.assessment_id),
+                "detection_event_id": str(detection_model.event_id),
+                "investigation_id": str(investigation_model.investigation_id),
+                "correlation_id": str(assessment_domain.correlation_id),
+                "source_ip": assessment_domain.source_ip,
+                "policy_version": assessment_domain.applied_policy.version,
+            },
+            timestamp=datetime.now(UTC),
+        )
+        self.db.add(creation_audit)
         await self.db.flush()
         return assessment_model
 

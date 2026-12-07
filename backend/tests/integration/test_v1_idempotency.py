@@ -70,6 +70,9 @@ class _ConcurrentInMemoryAsyncSession:
             return _FakeScalarResult(first_obj=self.policy_model)
         return _FakeScalarResult(scalar_val=0)
 
+    def add(self, instance: Any) -> None:
+        self.added.append(instance)
+
     def add_all(self, instances: list[Any]) -> None:
         self.added.extend(instances)
 

@@ -262,11 +262,14 @@ class _MultiTenantInMemoryAsyncSession:
                 entity = col_descs[0].get("entity")
                 expr = col_descs[0].get("expr")
                 # Handle SELECT count(...)
-                if entity is None and expr is not None and "count" in str(expr).lower():
-                    source_tables = list(statement.get_final_froms())
+                if expr is not None and "count" in str(expr).lower():
                     rows: list[Any] = []
-                    if source_tables:
-                        rows = self._bucket_for_table(source_tables[0].name)
+                    if entity is not None:
+                        rows = self._bucket_for_model(entity)
+                    else:
+                        source_tables = list(statement.get_final_froms())
+                        if source_tables:
+                            rows = self._bucket_for_table(source_tables[0].name)
                     matched = [r for r in rows if _eval_sql_expr(whereclause, r)]
                     return _FakeResult(scalar_val=len(matched))
 

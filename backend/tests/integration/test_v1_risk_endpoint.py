@@ -705,7 +705,9 @@ class TestV1RiskAssessmentEndpointContract:
         )
 
         audit_row = next(
-            o for o in fake_db_session.added if isinstance(o, AuditLogModel)
+            o
+            for o in fake_db_session.added
+            if isinstance(o, AuditLogModel) and o.action == "CONTAINMENT_HANDOFF_QUEUED"
         )
         assert audit_row.action == "CONTAINMENT_HANDOFF_QUEUED"
         assert audit_row.details["enforcement_executed"] is False

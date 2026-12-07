@@ -155,6 +155,7 @@ async def evaluate_risk_assessment(
                     investigation=investigation_domain,
                     tenant_id=claims.tenant_id,
                     policy_version=policy_version,
+                    actor_identifier=claims.sub,
                 )
                 await db.commit()
             except Exception:
