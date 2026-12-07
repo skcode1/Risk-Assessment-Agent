@@ -2,7 +2,7 @@
 # Multi-stage build for minimal attack surface and small image size
 
 # Build stage
-FROM python:3.12-slim-bookworm AS builder
+FROM python:3.12-slim-trixie AS builder
 
 WORKDIR /app
 
@@ -20,20 +20,23 @@ RUN pip install --no-cache-dir --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel
     && pip install --no-cache-dir --user -r requirements.txt
 
 # Runtime stage
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.12-slim-trixie AS runtime
 
 # Create non-root user
 RUN groupadd -r appuser && useradd -r -g appuser appuser
 
 WORKDIR /app
 
-# Apply OS security patches, install runtime libpq5 only, and patch base site-packages toolchain
+# Apply OS security patches, install runtime libpq5 only, and patch/prune base packaging toolchain
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
         libpq5 \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.46.2"
+    && apt-get autoremove -y \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/* \
+    && pip install --no-cache-dir --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.46.2" \
+    && python -m pip uninstall -y pip wheel \
+    && rm -rf /usr/local/lib/python3.12/ensurepip /root/.cache /tmp/*
 
 # Copy Python dependencies from builder
 COPY --from=builder /root/.local /home/appuser/.local

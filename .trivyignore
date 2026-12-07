@@ -28,3 +28,13 @@ CVE-2026-124709 2027-03-07
 
 # OS package: perl-base — perl-Archive-Tar DoS via crafted tar header, fix_deferred in Debian.
 CVE-2026-9538 2027-03-07
+
+# OS package: acl / libacl1 — Symlink traversal privilege escalation, no fixed Debian Trixie package yet.
+CVE-2026-54369 2027-03-07
+
+# OS package: ncurses — Buffer overflow vulnerability, no fixed Debian Trixie package yet.
+CVE-2025-69720 2027-03-07
+
+# OS package: systemd (libsystemd0, libudev1) — Local privilege escalation, no fixed Debian Trixie package yet.
+CVE-2026-16742 2027-03-07
+

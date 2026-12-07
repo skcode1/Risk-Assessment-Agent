@@ -138,7 +138,7 @@ class TestCIWorkflowSecurityGates:
 
     def test_dockerfile_applies_os_upgrades_and_patched_python_toolchain(self) -> None:
         dockerfile_text = DOCKERFILE_PATH.read_text(encoding="utf-8")
-        assert dockerfile_text.count("FROM python:3.12-slim-bookworm") == 2
+        assert dockerfile_text.count("FROM python:3.12-slim-trixie") == 2
         assert "apt-get upgrade -y" in dockerfile_text
         assert dockerfile_text.count("apt-get upgrade -y") >= 2
         assert "pip>=26.3" in dockerfile_text
