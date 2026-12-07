@@ -18,6 +18,7 @@ from prometheus_fastapi_instrumentator import Instrumentator
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.v1.router import api_router
 from app.core.config import settings
@@ -35,6 +36,111 @@ from app.core.redis import (
 from app.core.telemetry import setup_telemetry
 
 logger = logging.getLogger(__name__)
+
+MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
+
+
+class MaxRequestBodySizeMiddleware:
+    """ASGI middleware enforcing a hard upper limit on inbound HTTP request body bytes."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int = MAX_REQUEST_BODY_BYTES) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers") or [])
+        raw_content_length = headers.get(b"content-length")
+        if raw_content_length is not None:
+            try:
+                content_length = int(raw_content_length.decode("ascii"))
+            except (UnicodeDecodeError, ValueError):
+                resp = JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={
+                        "error_code": "INVALID_CONTENT_LENGTH",
+                        "message": "Invalid Content-Length header.",
+                        "status_code": 400,
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+
+            if content_length < 0:
+                resp = JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={
+                        "error_code": "INVALID_CONTENT_LENGTH",
+                        "message": "Content-Length header must be non-negative.",
+                        "status_code": 400,
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+
+            if content_length > self.max_bytes:
+                resp = JSONResponse(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    content={
+                        "error_code": "PAYLOAD_TOO_LARGE",
+                        "message": (
+                            f"Request payload exceeds maximum allowed size of "
+                            f"{self.max_bytes} bytes."
+                        ),
+                        "status_code": 413,
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+
+        if scope.get("method", "").upper() not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+
+        buffered_messages: list[Message] = []
+        total_bytes = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                buffered_messages.append(message)
+                if message["type"] == "http.disconnect":
+                    break
+                continue
+            body_chunk = message.get("body", b"")
+            total_bytes += len(body_chunk)
+            if total_bytes > self.max_bytes:
+                resp = JSONResponse(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    content={
+                        "error_code": "PAYLOAD_TOO_LARGE",
+                        "message": (
+                            f"Request payload exceeds maximum allowed size of "
+                            f"{self.max_bytes} bytes."
+                        ),
+                        "status_code": 413,
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+            buffered_messages.append(message)
+            if not message.get("more_body", False):
+                break
+
+        msg_index = 0
+
+        async def replay_receive() -> Message:
+            nonlocal msg_index
+            if msg_index < len(buffered_messages):
+                msg = buffered_messages[msg_index]
+                msg_index += 1
+                return msg
+            return await receive()
+
+        await self.app(scope, replay_receive, send)
+
 
 # Rate limiter instance
 limiter = Limiter(
@@ -130,6 +236,10 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=["X-Request-ID", "X-Response-Time-MS"],
+    )
+    app.add_middleware(
+        MaxRequestBodySizeMiddleware,
+        max_bytes=MAX_REQUEST_BODY_BYTES,
     )
 
     # Always initialize telemetry; OTEL_EXPORTER_OTLP_ENDPOINT configures the exporter

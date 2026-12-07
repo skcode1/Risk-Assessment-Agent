@@ -1,10 +1,10 @@
 """
 Integration tests for the V1 Risk Assessment endpoint (`POST /v1/risk-assessments`).
 
-Exercises the full FastAPI ASGI stack (authentication, Pydantic v2 validation,
-explicit V1 adapters, DeterministicRiskScoringKernel, DynamicRiskCategoryResolver,
-ScoringInvariantVerifier, Redis idempotency caching, and V1 response serialization)
-using lightweight in-process async DB and Redis doubles.
+Exercises the full FastAPI ASGI stack (HTTP body-size middleware, authentication,
+Pydantic v2 boundary validation, explicit V1 adapters, DeterministicRiskScoringKernel,
+DynamicRiskCategoryResolver, ScoringInvariantVerifier, Redis idempotency caching,
+and V1 response serialization) using lightweight in-process async DB and Redis doubles.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from app.domain.models.enums import (
     RiskCategory,
 )
 from app.domain.models.policy import RiskPolicy
-from app.main import app
+from app.main import MAX_REQUEST_BODY_BYTES, app
 
 
 class _FakeScalarResult:
@@ -230,8 +230,11 @@ async def v1_client(
         {
             "sub": "00000000-0000-0000-0000-000000000001",
             "preferred_username": "v1_tester",
-            "roles": ["ROLE_SECURITY_ADMIN"],
-            "scope": "assessments:read assessments:write",
+            "roles": ["ROLE_SECURITY_ADMIN", "ROLE_SOC_LEAD"],
+            "scope": (
+                "assessments:read assessments:write "
+                "assessments:override assessments:contain"
+            ),
             "iat": int(now.timestamp()),
             "exp": int(now.timestamp()) + 3600,
         },
@@ -528,6 +531,149 @@ class TestV1RiskAssessmentEndpointContract:
         )
         assert resp.status_code == 422, resp.text
         assert resp.json()["error_code"] == "INSUFFICIENT_EVIDENCE"
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]
+
+    @pytest.mark.parametrize("bad_ip", ["999.1.1.1", "10.0.0.1/24", "not-an-ip"])
+    async def test_rejects_invalid_ip_addresses_with_422(
+        self,
+        v1_client: AsyncClient,
+        fake_db_session: _InMemoryAsyncSession,
+        bad_ip: str,
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        payload["detection_event"]["context"]["source_ip"] = bad_ip
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-bad-ip-{uuid4()}"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]
+
+    @pytest.mark.parametrize(
+        "bad_ts",
+        [
+            "2026-12-07T10:00:00",
+            "2099-01-01T00:00:00Z",
+            "1990-01-01T00:00:00Z",
+            1733560000,
+        ],
+    )
+    async def test_rejects_invalid_timestamps_with_422(
+        self,
+        v1_client: AsyncClient,
+        fake_db_session: _InMemoryAsyncSession,
+        bad_ts: Any,
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        payload["detection_event"]["detected_at"] = bad_ts
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-bad-ts-{uuid4()}"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]
+
+    @pytest.mark.parametrize("bad_header_id", ["../etc/passwd", "has space", "a" * 129])
+    async def test_rejects_malformed_idempotency_key_header_with_422(
+        self,
+        v1_client: AsyncClient,
+        fake_db_session: _InMemoryAsyncSession,
+        bad_header_id: str,
+    ) -> None:
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=_v1_payload(confidence=0.9),
+            headers={"Idempotency-Key": bad_header_id},
+        )
+        assert resp.status_code == 422, resp.text
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]
+
+    async def test_rejects_malformed_policy_version_query_param_with_422(
+        self,
+        v1_client: AsyncClient,
+        fake_db_session: _InMemoryAsyncSession,
+    ) -> None:
+        resp = await v1_client.post(
+            "/v1/risk-assessments?policy_version=../evil",
+            json=_v1_payload(confidence=0.9),
+            headers={"Idempotency-Key": f"v1-bad-pol-{uuid4()}"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert not [
+            obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
+        ]
+
+    @pytest.mark.parametrize(
+        "bad_path_id", ["not-a-uuid", str(uuid4()).replace("-", "")]
+    )
+    async def test_rejects_malformed_assessment_id_path_params_with_422(
+        self,
+        v1_client: AsyncClient,
+        bad_path_id: str,
+    ) -> None:
+        get_resp = await v1_client.get(f"/v1/risk-assessments/{bad_path_id}")
+        assert get_resp.status_code == 422
+
+        contain_resp = await v1_client.post(
+            f"/v1/risk-assessments/{bad_path_id}/actions/contain",
+            json={"action": "ISOLATE_HOST"},
+        )
+        assert contain_resp.status_code == 422
+
+    async def test_rejects_strict_override_and_containment_violations_with_422(
+        self, v1_client: AsyncClient
+    ) -> None:
+        valid_id = str(uuid4())
+
+        bad_override = await v1_client.post(
+            f"/v1/risk-assessments/{valid_id}/override",
+            json={
+                "override_score": True,
+                "override_rating": "LOW",
+                "justification": "Valid length justification text.",
+            },
+        )
+        assert bad_override.status_code == 422
+
+        bad_contain = await v1_client.post(
+            f"/v1/risk-assessments/{valid_id}/actions/contain",
+            json={"action": "ISOLATE_HOST", "unexpected_field": "forbid"},
+        )
+        assert bad_contain.status_code == 422
+
+        good_contain = await v1_client.post(
+            f"/v1/risk-assessments/{valid_id}/actions/contain",
+            json={"action": "ISOLATE_HOST", "target_host": "srv-db-01.corp.internal"},
+        )
+        assert good_contain.status_code == 202
+        assert good_contain.json()["action"] == "ISOLATE_HOST"
+
+    async def test_rejects_oversized_http_payload_with_413(
+        self, v1_client: AsyncClient, fake_db_session: _InMemoryAsyncSession
+    ) -> None:
+        oversized_raw = b"{" + (b'"k":"' + b"x" * MAX_REQUEST_BODY_BYTES + b'"}')
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            content=oversized_raw,
+            headers={
+                "Content-Type": "application/json",
+                "Idempotency-Key": f"v1-413-{uuid4()}",
+            },
+        )
+        assert resp.status_code == 413, resp.text
+        assert resp.json()["error_code"] == "PAYLOAD_TOO_LARGE"
         assert not [
             obj for obj in fake_db_session.added if isinstance(obj, RiskAssessmentModel)
         ]

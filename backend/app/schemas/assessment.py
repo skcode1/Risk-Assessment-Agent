@@ -210,12 +210,12 @@ RiskAssessmentDetailResponse = AssessmentDetailResponse
 class AssessmentOverrideRequest(BaseModel):
     """Schema for human-in-the-loop analyst score override and containment workflows."""
 
-    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     override_score: Annotated[float, Field(..., ge=0.0, le=100.0)]
     override_rating: RiskCategory = Field(...)
-    justification: Annotated[str, Field(..., min_length=10, max_length=1024)]
-    ticket_reference: Annotated[str | None, Field(default=None, max_length=64)]
+    justification: Annotated[str, Field(..., min_length=10, max_length=2000)]
+    ticket_reference: Annotated[str | None, Field(default=None, max_length=128)]
 
 
 class AssessmentListResponse(BaseModel):

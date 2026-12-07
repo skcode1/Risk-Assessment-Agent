@@ -9,12 +9,10 @@ analyst score override workflows, and host containment triggers with strict RBAC
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Any
-from uuid import UUID
 
 import redis.asyncio as aioredis
 from fastapi import (
     APIRouter,
-    Body,
     Depends,
     Header,
     Path,
@@ -28,12 +26,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.adapters import (
     V1AdapterValidationError,
+    V1ContainmentActionRequest,
+    V1RiskAssessmentOverrideRequest,
     V1RiskAssessmentRequest,
     V1RiskAssessmentResponse,
     to_domain_detection,
     to_domain_investigation,
     to_v1_risk_response,
 )
+from app.api.v1.schemas import StrictExternalId, StrictUUID
 from app.core.database import get_db_session
 from app.core.exceptions import (
     AssessmentNotFoundException,
@@ -44,10 +45,7 @@ from app.core.security import TokenClaims, require_roles, require_scopes
 from app.core.telemetry import get_tracer
 from app.db.models.assessment import RiskAssessmentModel
 from app.db.models.audit import AuditLogModel
-from app.schemas.assessment import (
-    AssessmentDetailResponse,
-    AssessmentOverrideRequest,
-)
+from app.schemas.assessment import AssessmentDetailResponse
 from app.services.risk_service import RiskOrchestrationService
 
 router = APIRouter()
@@ -85,14 +83,14 @@ async def evaluate_risk_assessment(
     redis: Annotated[aioredis.Redis, Depends(get_redis_client)],
     claims: Annotated[TokenClaims, Depends(require_scopes("assessments:write"))],
     idempotency_key: Annotated[
-        str | None,
+        StrictExternalId | None,
         Header(
             alias="Idempotency-Key",
             description="Unique token preventing duplicate evaluation of identical events",
         ),
     ] = None,
     policy_version: Annotated[
-        str | None,
+        StrictExternalId | None,
         Query(description="Specific immutable risk policy version to evaluate against"),
     ] = None,
 ) -> V1RiskAssessmentResponse | JSONResponse:
@@ -188,7 +186,7 @@ async def evaluate_risk_assessment(
 )
 async def get_risk_assessment_by_id(
     assessment_id: Annotated[
-        UUID, Path(description="Primary UUID of the risk assessment record")
+        StrictUUID, Path(description="Primary UUID of the risk assessment record")
     ],
     db: Annotated[AsyncSession, Depends(get_db_session)],
     claims: Annotated[TokenClaims, Depends(require_scopes("assessments:read"))],
@@ -214,9 +212,9 @@ async def get_risk_assessment_by_id(
 )
 async def override_risk_assessment(
     assessment_id: Annotated[
-        UUID, Path(description="Primary UUID of the risk assessment to override")
+        StrictUUID, Path(description="Primary UUID of the risk assessment to override")
     ],
-    request: AssessmentOverrideRequest,
+    request: V1RiskAssessmentOverrideRequest,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     claims: Annotated[
         TokenClaims,
@@ -273,8 +271,9 @@ async def override_risk_assessment(
 )
 async def trigger_containment_action(
     assessment_id: Annotated[
-        UUID, Path(description="Primary UUID of the risk assessment")
+        StrictUUID, Path(description="Primary UUID of the risk assessment")
     ],
+    payload: V1ContainmentActionRequest,
     claims: Annotated[
         TokenClaims,
         Depends(require_scopes("assessments:contain")),
@@ -282,12 +281,11 @@ async def trigger_containment_action(
             require_roles("ROLE_SOC_ANALYST_L2", "ROLE_SOC_LEAD", "ROLE_SECURITY_ADMIN")
         ),
     ],
-    payload: dict[str, Any] = Body(...),
 ) -> dict[str, Any]:
     """Triggers automated containment workflows; restricted to Tier-2+ SOC roles."""
     return {
         "assessment_id": str(assessment_id),
-        "action": payload.get("action", "ISOLATE_HOST"),
+        "action": payload.action,
         "status": "QUEUED",
         "initiated_by": claims.sub,
     }

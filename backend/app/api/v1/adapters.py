@@ -38,11 +38,13 @@ from pydantic import ValidationError
 
 from app.api.v1.schemas import (
     V1AppliedPolicySummary,
+    V1ContainmentActionRequest,
     V1DetectionContext,
     V1DetectionEvent,
     V1DetectionMetrics,
     V1InvestigationResult,
     V1InvestigationTelemetry,
+    V1RiskAssessmentOverrideRequest,
     V1RiskAssessmentRequest,
     V1RiskAssessmentResponse,
     V1RiskComponents,
@@ -605,11 +607,13 @@ def to_v1_risk_response(
 __all__ = [
     "V1AdapterValidationError",
     "V1AppliedPolicySummary",
+    "V1ContainmentActionRequest",
     "V1DetectionContext",
     "V1DetectionEvent",
     "V1DetectionMetrics",
     "V1InvestigationResult",
     "V1InvestigationTelemetry",
+    "V1RiskAssessmentOverrideRequest",
     "V1RiskAssessmentRequest",
     "V1RiskAssessmentResponse",
     "V1RiskComponents",

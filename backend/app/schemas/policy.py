@@ -212,7 +212,7 @@ class PolicyBase(BaseModel):
 class PolicyCreateRequest(PolicyBase):
     """Ingestion schema expected by POST /api/v1/policies."""
 
-    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     policy_id: Annotated[UUID | None, Field(default=None)]
     version: Annotated[str | int | None, Field(default="risk-policy-2026-01")]
@@ -223,7 +223,7 @@ class PolicyCreateRequest(PolicyBase):
 class PolicyUpdateRequest(BaseModel):
     """Schema for updating or patching an existing policy."""
 
-    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     name: str | None = Field(default=None, min_length=2, max_length=128)
     description: str | None = Field(default=None, max_length=512)

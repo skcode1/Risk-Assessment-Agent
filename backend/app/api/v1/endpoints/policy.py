@@ -6,12 +6,12 @@ and non-invariance policy updates with strict RBAC enforcement.
 """
 
 from typing import Annotated
-from uuid import UUID
 
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.schemas import StrictExternalId, StrictUUID
 from app.core.database import get_db_session
 from app.core.redis import get_redis_client
 from app.core.security import TokenClaims, require_roles, require_scopes
@@ -54,7 +54,7 @@ async def get_active_policy(
     description="Fetches a specific immutable risk policy snapshot by its version string.",
 )
 async def get_policy_by_version(
-    version: str,
+    version: StrictExternalId,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     claims: Annotated[TokenClaims, Depends(require_scopes("policies:read"))],
 ) -> PolicyResponse:
@@ -74,7 +74,7 @@ async def get_policy_by_version(
     description="Fetches a specific risk policy record by its unique identifier.",
 )
 async def get_policy_by_id(
-    policy_id: UUID,
+    policy_id: StrictUUID,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     claims: Annotated[TokenClaims, Depends(require_scopes("policies:read"))],
 ) -> PolicyResponse:
@@ -152,7 +152,7 @@ async def create_policy(
     description="Promotes a specific policy version to active status and deactivates any existing active policy.",
 )
 async def activate_policy(
-    version: str,
+    version: StrictExternalId,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     redis: Annotated[aioredis.Redis, Depends(get_redis_client)],
     claims: Annotated[
@@ -177,7 +177,7 @@ async def activate_policy(
     description="Modifies non-scoring metadata attributes (such as description and custom tags) of a policy.",
 )
 async def update_policy(
-    version: str,
+    version: StrictExternalId,
     request: PolicyUpdateRequest,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     redis: Annotated[aioredis.Redis, Depends(get_redis_client)],

@@ -7,13 +7,13 @@ OpenTelemetry distributed tracing, and transactional DB persistence.
 """
 
 from typing import Annotated
-from uuid import UUID
 
 import redis.asyncio as aioredis
 from fastapi import APIRouter, Depends, Header, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.schemas import StrictExternalId, StrictUUID
 from app.core.database import get_db_session
 from app.core.exceptions import IdempotencyConflictException
 from app.core.redis import get_redis_client
@@ -52,7 +52,7 @@ async def ingest_investigation_telemetry(
     redis: Annotated[aioredis.Redis, Depends(get_redis_client)],
     claims: Annotated[TokenClaims, Depends(require_scopes("investigations:write"))],
     idempotency_key: Annotated[
-        str | None,
+        StrictExternalId | None,
         Header(
             alias="Idempotency-Key",
             description="Unique token preventing duplicate ingestion of identical investigation",
@@ -117,7 +117,7 @@ async def ingest_investigation_telemetry(
     description="Fetches an investigation record, detailed touched endpoints, and metadata context by UUID.",
 )
 async def get_investigation_by_id(
-    investigation_id: UUID,
+    investigation_id: StrictUUID,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     claims: Annotated[TokenClaims, Depends(require_scopes("investigations:read"))],
 ) -> InvestigationDetailResponse:
@@ -148,7 +148,7 @@ async def get_investigation_by_id(
     description="Fetches the most recent correlated investigation telemetry associated with an incident correlation UUID.",
 )
 async def get_investigation_by_correlation_id(
-    correlation_id: UUID,
+    correlation_id: StrictUUID,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     claims: Annotated[TokenClaims, Depends(require_scopes("investigations:read"))],
 ) -> InvestigationDetailResponse:
