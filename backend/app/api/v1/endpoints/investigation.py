@@ -70,7 +70,9 @@ async def ingest_investigation_telemetry(
         span.set_attribute("correlation_id", str(request.correlation_id))
         span.set_attribute("detection_event_id", str(request.detection_event_id))
 
-        async def _execute_ingest() -> tuple[int, InvestigationResponse]:
+        async def _execute_ingest(
+            *, commit_transaction: bool = True
+        ) -> tuple[int, InvestigationResponse]:
             investigation_service = InvestigationOrchestrationService(
                 db_session=db,
                 redis_client=redis,
@@ -81,7 +83,8 @@ async def ingest_investigation_telemetry(
                     tenant_id=claims.tenant_id,
                     actor_identifier=claims.preferred_username or claims.sub,
                 )
-                await db.commit()
+                if commit_transaction:
+                    await db.commit()
             except Exception:
                 await db.rollback()
                 raise
@@ -89,20 +92,21 @@ async def ingest_investigation_telemetry(
 
         if idempotency_key:
             span.set_attribute("idempotency_key", idempotency_key)
-            idempotency_manager = IdempotencyManager(redis)
+            idempotency_manager = IdempotencyManager(redis, db_session=db)
             outcome = await idempotency_manager.execute(
                 claims=claims,
                 idempotency_key=idempotency_key,
                 payload=request,
                 target_params={"route": "POST:/v1/investigations"},
-                operation=_execute_ingest,
+                endpoint="POST:/v1/investigations",
+                operation=lambda: _execute_ingest(commit_transaction=False),
             )
             if outcome.replayed:
                 response.status_code = status.HTTP_200_OK
                 return InvestigationResponse.model_validate(outcome.response_body)
             return outcome.response_body
 
-        _, result = await _execute_ingest()
+        _, result = await _execute_ingest(commit_transaction=True)
         return result
 
 

@@ -14,7 +14,7 @@ evaluated against stored multi-tenant rows.
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Self
 from uuid import uuid4
 
@@ -23,6 +23,7 @@ import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Select, Update
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import settings
 from app.core.database import get_db_session
@@ -30,6 +31,7 @@ from app.core.redis import get_redis_client
 from app.db.models.assessment import RiskAssessmentModel
 from app.db.models.audit import AuditLogModel
 from app.db.models.detection import DetectionModel
+from app.db.models.idempotency import IdempotencyRecordModel
 from app.db.models.investigation import InvestigationModel
 from app.db.models.policy import PolicyModel
 from app.domain.models.enums import (
@@ -163,6 +165,8 @@ class _MultiTenantInMemoryAsyncSession:
         self.investigations: list[InvestigationModel] = []
         self.assessments: list[RiskAssessmentModel] = []
         self.audit_logs: list[AuditLogModel] = []
+        self.idempotency_records: list[IdempotencyRecordModel] = []
+        self._uncommitted: list[Any] = []
 
     def _bucket_for_model(self, model_cls: Any) -> list[Any]:
         mapping: dict[Any, list[Any]] = {
@@ -171,6 +175,7 @@ class _MultiTenantInMemoryAsyncSession:
             InvestigationModel: self.investigations,
             RiskAssessmentModel: self.assessments,
             AuditLogModel: self.audit_logs,
+            IdempotencyRecordModel: self.idempotency_records,
         }
         return mapping.get(model_cls, [])
 
@@ -184,6 +189,7 @@ class _MultiTenantInMemoryAsyncSession:
             "investigations": self.investigations,
             "risk_assessments": self.assessments,
             "audit_logs": self.audit_logs,
+            "idempotency_records": self.idempotency_records,
         }
         return mapping.get(table_name, [])
 
@@ -230,18 +236,48 @@ class _MultiTenantInMemoryAsyncSession:
                     obj.created_at = now
                 if obj not in self.audit_logs:
                     self.audit_logs.append(obj)
+                    self._uncommitted.append(obj)
+            elif isinstance(obj, IdempotencyRecordModel):
+                if obj.id is None:
+                    obj.id = uuid4()
+                if obj.created_at is None:
+                    obj.created_at = now
+                if obj.expires_at is None:
+                    obj.expires_at = now + timedelta(hours=24)
+                for existing in self.idempotency_records:
+                    if (
+                        existing.caller_scope_hash == obj.caller_scope_hash
+                        and existing.endpoint == obj.endpoint
+                        and existing.idempotency_key == obj.idempotency_key
+                    ):
+                        raise IntegrityError(
+                            "INSERT INTO idempotency_records",
+                            {},
+                            Exception("uq_idempotency_caller_endpoint_key"),
+                        )
+                self.idempotency_records.append(obj)
+                self._uncommitted.append(obj)
+
+            if obj not in self._uncommitted and not isinstance(
+                obj, (AuditLogModel, IdempotencyRecordModel)
+            ):
+                self._uncommitted.append(obj)
 
     async def flush(self) -> None:
         pass
 
     async def commit(self) -> None:
-        pass
+        self._uncommitted.clear()
 
     async def refresh(self, obj: Any) -> None:
         pass
 
     async def rollback(self) -> None:
-        pass
+        for obj in self._uncommitted:
+            bucket = self._bucket_for_model(type(obj))
+            if obj in bucket:
+                bucket.remove(obj)
+        self._uncommitted.clear()
 
     async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> _FakeResult:
         if isinstance(statement, Update):

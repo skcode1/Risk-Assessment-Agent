@@ -141,7 +141,9 @@ async def evaluate_risk_assessment(
                 content=exc.to_dict(),
             )
 
-        async def _execute_assessment() -> tuple[int, V1RiskAssessmentResponse]:
+        async def _execute_assessment(
+            *, commit_transaction: bool = True
+        ) -> tuple[int, V1RiskAssessmentResponse]:
             risk_service = RiskOrchestrationService(
                 db_session=db,
                 redis_client=redis,
@@ -157,7 +159,8 @@ async def evaluate_risk_assessment(
                     policy_version=policy_version,
                     actor_identifier=claims.sub,
                 )
-                await db.commit()
+                if commit_transaction:
+                    await db.commit()
             except Exception:
                 await db.rollback()
                 raise
@@ -170,7 +173,7 @@ async def evaluate_risk_assessment(
 
         if idempotency_key:
             span.set_attribute("idempotency_key", idempotency_key)
-            idempotency_manager = IdempotencyManager(redis)
+            idempotency_manager = IdempotencyManager(redis, db_session=db)
             try:
                 outcome = await idempotency_manager.execute(
                     claims=claims,
@@ -180,7 +183,8 @@ async def evaluate_risk_assessment(
                         "route": "POST:/v1/risk-assessments",
                         "policy_version": policy_version,
                     },
-                    operation=_execute_assessment,
+                    endpoint="POST:/v1/risk-assessments",
+                    operation=lambda: _execute_assessment(commit_transaction=False),
                 )
             except V1AdapterValidationError as exc:
                 return JSONResponse(
@@ -193,7 +197,7 @@ async def evaluate_risk_assessment(
             return outcome.response_body
 
         try:
-            _, v1_result = await _execute_assessment()
+            _, v1_result = await _execute_assessment(commit_transaction=True)
             return v1_result
         except V1AdapterValidationError as exc:
             return JSONResponse(

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Self
 from uuid import uuid4
 
@@ -19,18 +19,22 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from app.api.v1.schemas import V1RiskAssessmentRequest
 from app.core.config import settings
 from app.core.database import get_db_session
 from app.core.idempotency import (
+    IdempotencyAcquisition,
+    IdempotencyManager,
     build_idempotency_redis_key,
     compute_canonical_payload_hash,
 )
 from app.core.redis import get_redis_client
 from app.db.models.assessment import RiskAssessmentModel
+from app.db.models.audit import AuditLogModel
+from app.db.models.idempotency import IdempotencyRecordModel
 from app.db.models.policy import PolicyModel
 from app.domain.models.enums import (
     DetectionSeverity,
@@ -77,6 +81,15 @@ class _TransactionalInMemorySession:
         stmt_text = str(statement)
         if "FROM policies" in stmt_text:
             return _FakeScalarResult(first_obj=self.policy)
+        if "FROM idempotency_records" in stmt_text:
+            from tests.security.test_tenant_isolation import _eval_sql_expr
+
+            records = [
+                o for o in self.committed if isinstance(o, IdempotencyRecordModel)
+            ]
+            whereclause = getattr(statement, "whereclause", None)
+            matched = [r for r in records if _eval_sql_expr(whereclause, r)]
+            return _FakeScalarResult(first_obj=matched[0] if matched else None)
         return _FakeScalarResult(scalar_val=0)
 
     def add(self, obj: Any) -> None:
@@ -87,9 +100,28 @@ class _TransactionalInMemorySession:
 
     async def flush(self) -> None:
         now = datetime.now(UTC)
+        committed_idemp = [
+            o for o in self.committed if isinstance(o, IdempotencyRecordModel)
+        ]
         for obj in self.pending:
             if isinstance(obj, RiskAssessmentModel) and obj.created_at is None:
                 obj.created_at = now
+            elif isinstance(obj, IdempotencyRecordModel):
+                for existing in committed_idemp:
+                    if (
+                        existing.caller_scope_hash == obj.caller_scope_hash
+                        and existing.endpoint == obj.endpoint
+                        and existing.idempotency_key == obj.idempotency_key
+                    ):
+                        raise IntegrityError(
+                            "INSERT INTO idempotency_records",
+                            {},
+                            Exception("uq_idempotency_caller_endpoint_key"),
+                        )
+                if obj.created_at is None:
+                    obj.created_at = now
+                if obj.expires_at is None:
+                    obj.expires_at = now + timedelta(hours=24)
 
     async def commit(self) -> None:
         if self.next_commit_error is not None:
@@ -106,6 +138,14 @@ class _TransactionalInMemorySession:
     @property
     def committed_assessments(self) -> list[RiskAssessmentModel]:
         return [o for o in self.committed if isinstance(o, RiskAssessmentModel)]
+
+    @property
+    def committed_idempotency_records(self) -> list[IdempotencyRecordModel]:
+        return [o for o in self.committed if isinstance(o, IdempotencyRecordModel)]
+
+    @property
+    def committed_audits(self) -> list[AuditLogModel]:
+        return [o for o in self.committed if isinstance(o, AuditLogModel)]
 
 
 class _FakePipeline:
@@ -137,6 +177,7 @@ class _InMemoryRedis:
         self.kv: dict[str, str] = {}
         self.zset_counts: dict[str, int] = {}
         self.next_set_error: Exception | None = None
+        self.fail_mark_completed_error: Exception | None = None
 
     async def set(
         self, key: str, value: str, ex: int | None = None, nx: bool = False
@@ -144,6 +185,10 @@ class _InMemoryRedis:
         if self.next_set_error is not None:
             err = self.next_set_error
             self.next_set_error = None
+            raise err
+        if not nx and self.fail_mark_completed_error is not None:
+            err = self.fail_mark_completed_error
+            self.fail_mark_completed_error = None
             raise err
         if nx and key in self.kv:
             return False
@@ -367,6 +412,126 @@ class TestInProcessResilienceHandlers:
             assert r4.status_code == 200
             assert r4.json() == r3.json()
             assert len(db.committed_assessments) == 1
+        finally:
+            await client.aclose()
+            app.dependency_overrides.clear()
+
+    async def test_post_commit_redis_failure_falls_back_to_postgres_ledger_and_rejects_conflict(
+        self,
+    ) -> None:
+        """
+        Core dual-write elimination regression test:
+        1. Attempt 1: SET NX succeeds, Postgres commits Assessment + IdempotencyRecord,
+           post-commit Redis mark_completed raises TimeoutError -> client still gets 201.
+        2. Attempt 2: Retry with same key & payload hits Postgres IdempotencyRecord,
+           warms Redis, and returns 200 with exact same assessment_id (1 DB row total).
+        3. Attempt 3: Redis cleared + same key + mutated payload hits Postgres
+           IdempotencyRecord and rejects with 409 IDEMPOTENCY_CONFLICT.
+        """
+        db = _TransactionalInMemorySession(_seed_policy())
+        redis = _InMemoryRedis()
+        client = await _make_client(db, redis)
+        try:
+            payload = _valid_payload()
+            idemp_key = f"dual-write-{uuid4()}"
+            redis_key = build_idempotency_redis_key(
+                caller_scope="tenant-resil:resil-u1", idempotency_key=idemp_key
+            )
+
+            redis.fail_mark_completed_error = RedisTimeoutError(
+                "Simulated post-commit Redis completion timeout"
+            )
+            r1 = await client.post(
+                "/v1/risk-assessments",
+                json=payload,
+                headers={"Idempotency-Key": idemp_key},
+            )
+            assert r1.status_code == 201, r1.text
+            assert len(db.committed_assessments) == 1
+            assert len(db.committed_idempotency_records) == 1
+            assert len(db.committed_audits) == 1
+            assert redis_key not in redis.kv
+
+            # Attempt 2: retry recovers from Postgres ledger cleanly
+            r2 = await client.post(
+                "/v1/risk-assessments",
+                json=payload,
+                headers={"Idempotency-Key": idemp_key},
+            )
+            assert r2.status_code == 200, r2.text
+            assert r2.json() == r1.json()
+            assert len(db.committed_assessments) == 1
+            assert len(db.committed_audits) == 1
+            assert redis_key in redis.kv
+
+            # Attempt 3: clear Redis cache and reuse key with mutated payload -> 409 from DB
+            redis.kv.clear()
+            mutated = json.loads(json.dumps(payload))
+            mutated["detection_event"]["metrics"]["confidence"] = 0.2
+            r3 = await client.post(
+                "/v1/risk-assessments",
+                json=mutated,
+                headers={"Idempotency-Key": idemp_key},
+            )
+            assert r3.status_code == 409
+            assert r3.json()["error_code"] == "IDEMPOTENCY_CONFLICT"
+            assert len(db.committed_assessments) == 1
+        finally:
+            await client.aclose()
+            app.dependency_overrides.clear()
+
+    async def test_integrity_error_race_on_idempotency_key_returns_winner_without_duplicates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db = _TransactionalInMemorySession(_seed_policy())
+        redis = _InMemoryRedis()
+        client = await _make_client(db, redis)
+        try:
+            payload = _valid_payload()
+            idemp_key = f"race-asgi-{uuid4()}"
+
+            r1 = await client.post(
+                "/v1/risk-assessments",
+                json=payload,
+                headers={"Idempotency-Key": idemp_key},
+            )
+            assert r1.status_code == 201
+            assert len(db.committed_assessments) == 1
+
+            # Force second worker to miss Redis and miss initial DB pre-check so it
+            # inserts into DB and hits uq_idempotency_caller_endpoint_key IntegrityError.
+            redis.kv.clear()
+            orig_lookup = IdempotencyManager._lookup_durable_record
+            lookup_count = 0
+
+            async def _race_lookup(
+                mgr_self: IdempotencyManager, *args: Any, **kwargs: Any
+            ) -> Any:
+                nonlocal lookup_count
+                lookup_count += 1
+                if lookup_count == 1:
+                    return None
+                return await orig_lookup(mgr_self, *args, **kwargs)
+
+            async def _race_acquire(
+                *args: Any, **kwargs: Any
+            ) -> IdempotencyAcquisition:
+                return IdempotencyAcquisition(acquired=True)
+
+            monkeypatch.setattr(IdempotencyManager, "acquire_or_wait", _race_acquire)
+            monkeypatch.setattr(
+                IdempotencyManager, "_lookup_durable_record", _race_lookup
+            )
+
+            r2 = await client.post(
+                "/v1/risk-assessments",
+                json=payload,
+                headers={"Idempotency-Key": idemp_key},
+            )
+            assert r2.status_code == 200, r2.text
+            assert r2.json() == r1.json()
+            assert len(db.committed_assessments) == 1
+            assert db.rollback_calls >= 1
         finally:
             await client.aclose()
             app.dependency_overrides.clear()

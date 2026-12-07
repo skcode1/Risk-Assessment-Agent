@@ -19,6 +19,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from redis.exceptions import TimeoutError as RedisTimeoutError
+from sqlalchemy.exc import IntegrityError
 
 from app.core.exceptions import IdempotencyConflictException
 from app.core.idempotency import (
@@ -28,6 +30,7 @@ from app.core.idempotency import (
     derive_caller_scope,
 )
 from app.core.security import TokenClaims
+from app.db.models.idempotency import IdempotencyRecordModel
 
 
 class _InMemoryRedis:
@@ -324,5 +327,248 @@ class TestIdempotencyManagerLifecycle:
                 idempotency_key="stuck-key",
                 payload=payload,
                 operation=_never_runs,
+            )
+        assert exc_info.value.status_code == 409
+
+
+class _ScalarSeq:
+    def __init__(self, row: Any | None) -> None:
+        self._row = row
+
+    def first(self) -> Any | None:
+        return self._row
+
+
+class _QueryRes:
+    def __init__(self, row: Any | None) -> None:
+        self._row = row
+
+    def scalars(self) -> _ScalarSeq:
+        return _ScalarSeq(self._row)
+
+
+class _DurableIdempotencyDbDouble:
+    """Minimal transactional DB double enforcing uq_idempotency_caller_endpoint_key."""
+
+    def __init__(self) -> None:
+        self.committed: list[IdempotencyRecordModel] = []
+        self.pending: list[IdempotencyRecordModel] = []
+
+    def add(self, obj: Any) -> None:
+        if isinstance(obj, IdempotencyRecordModel):
+            self.pending.append(obj)
+
+    async def execute(self, statement: Any) -> _QueryRes:
+        from tests.security.test_tenant_isolation import _eval_sql_expr
+
+        whereclause = getattr(statement, "whereclause", None)
+        matched = [r for r in self.committed if _eval_sql_expr(whereclause, r)]
+        return _QueryRes(matched[0] if matched else None)
+
+    async def flush(self) -> None:
+        for obj in self.pending:
+            for existing in self.committed:
+                if (
+                    existing.caller_scope_hash == obj.caller_scope_hash
+                    and existing.endpoint == obj.endpoint
+                    and existing.idempotency_key == obj.idempotency_key
+                ):
+                    raise IntegrityError(
+                        "INSERT INTO idempotency_records",
+                        {},
+                        Exception("uq_idempotency_caller_endpoint_key"),
+                    )
+
+    async def commit(self) -> None:
+        self.committed.extend(self.pending)
+        self.pending.clear()
+
+    async def rollback(self) -> None:
+        self.pending.clear()
+
+
+@pytest.mark.asyncio
+class TestDurablePostgresIdempotencyLedger:
+    """Verify dual-write elimination, DB fallback, and IntegrityError race recovery."""
+
+    async def test_post_commit_redis_failure_recovers_from_postgres_ledger(
+        self,
+    ) -> None:
+        class _FailMarkCompletedRedis(_InMemoryRedis):
+            async def set(
+                self,
+                key: str,
+                value: str,
+                ex: int | None = None,
+                nx: bool = False,
+            ) -> bool:
+                if not nx:
+                    raise RedisTimeoutError("Simulated post-commit Redis SET timeout")
+                return await super().set(key, value, ex=ex, nx=nx)
+
+        redis = _FailMarkCompletedRedis()
+        db = _DurableIdempotencyDbDouble()
+        mgr = IdempotencyManager(redis, db_session=db)  # type: ignore[arg-type]
+        claims = _make_claims(sub="dur-u1", tenant_id="tenant-dur")
+        calls = 0
+
+        async def _op() -> tuple[int, dict[str, Any]]:
+            nonlocal calls
+            calls += 1
+            return 201, {"assessment_id": "11111111-1111-4111-8111-111111111111"}
+
+        first = await mgr.execute(
+            claims=claims,
+            idempotency_key="post-commit-fail",
+            payload={"confidence": 0.9},
+            target_params={"route": "POST:/v1/risk-assessments"},
+            endpoint="POST:/v1/risk-assessments",
+            operation=_op,
+        )
+        assert first.replayed is False
+        assert first.status_code == 201
+        assert calls == 1
+        assert len(db.committed) == 1
+        # Lock must not remain orphaned after mark_completed failure
+        assert redis.store == {}
+
+        # Restore working Redis and retry -> recovers from durable Postgres ledger
+        working_redis = _InMemoryRedis()
+        mgr_retry = IdempotencyManager(working_redis, db_session=db)  # type: ignore[arg-type]
+        second = await mgr_retry.execute(
+            claims=claims,
+            idempotency_key="post-commit-fail",
+            payload={"confidence": 0.9},
+            target_params={"route": "POST:/v1/risk-assessments"},
+            endpoint="POST:/v1/risk-assessments",
+            operation=_op,
+        )
+        assert calls == 1
+        assert second.replayed is True
+        assert second.status_code == 200
+        assert second.response_body == {
+            "assessment_id": "11111111-1111-4111-8111-111111111111"
+        }
+        # Redis cache was warmed on fallback read
+        assert len(working_redis.store) == 1
+
+    async def test_post_commit_redis_failure_then_mutated_payload_raises_409(
+        self,
+    ) -> None:
+        class _FailMarkCompletedOnceRedis(_InMemoryRedis):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fail_write = True
+
+            async def set(
+                self,
+                key: str,
+                value: str,
+                ex: int | None = None,
+                nx: bool = False,
+            ) -> bool:
+                if not nx and self.fail_write:
+                    self.fail_write = False
+                    raise RedisTimeoutError("post-commit timeout")
+                return await super().set(key, value, ex=ex, nx=nx)
+
+        redis = _FailMarkCompletedOnceRedis()
+        db = _DurableIdempotencyDbDouble()
+        mgr = IdempotencyManager(redis, db_session=db)  # type: ignore[arg-type]
+        claims = _make_claims(sub="dur-u2", tenant_id="tenant-dur")
+
+        async def _op() -> tuple[int, dict[str, Any]]:
+            return 201, {"assessment_id": "22222222-2222-4222-8222-222222222222"}
+
+        await mgr.execute(
+            claims=claims,
+            idempotency_key="mutated-after-redis-fail",
+            payload={"confidence": 0.9},
+            target_params={"route": "POST:/v1/risk-assessments"},
+            endpoint="POST:/v1/risk-assessments",
+            operation=_op,
+        )
+
+        with pytest.raises(IdempotencyConflictException) as exc_info:
+            await mgr.execute(
+                claims=claims,
+                idempotency_key="mutated-after-redis-fail",
+                payload={"confidence": 0.3},
+                target_params={"route": "POST:/v1/risk-assessments"},
+                endpoint="POST:/v1/risk-assessments",
+                operation=_op,
+            )
+        assert exc_info.value.status_code == 409
+        assert exc_info.value.error_code == "IDEMPOTENCY_CONFLICT"
+
+    async def test_unique_constraint_integrity_error_race_recovery(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.core.idempotency import IdempotencyAcquisition
+
+        redis = _InMemoryRedis()
+        db = _DurableIdempotencyDbDouble()
+        mgr = IdempotencyManager(redis, db_session=db)  # type: ignore[arg-type]
+        claims = _make_claims(sub="race-u1", tenant_id="tenant-race")
+
+        async def _op_winner() -> tuple[int, dict[str, Any]]:
+            return 201, {"assessment_id": "33333333-3333-4333-8333-333333333333"}
+
+        await mgr.execute(
+            claims=claims,
+            idempotency_key="race-key",
+            payload={"confidence": 0.9},
+            target_params={"route": "POST:/v1/risk-assessments"},
+            endpoint="POST:/v1/risk-assessments",
+            operation=_op_winner,
+        )
+
+        # Simulate a racing worker bypassing both Redis AND initial DB lookup
+        # (e.g. two concurrent inserts before either committed), hitting IntegrityError.
+        async def _bypass_acquire(*args: Any, **kwargs: Any) -> IdempotencyAcquisition:
+            return IdempotencyAcquisition(acquired=True)
+
+        calls = 0
+
+        async def _bypass_lookup(
+            *args: Any, **kwargs: Any
+        ) -> IdempotencyRecordModel | None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return None  # Miss on pre-check
+            return db.committed[0]  # Present after IntegrityError rollback
+
+        monkeypatch.setattr(mgr, "acquire_or_wait", _bypass_acquire)
+        monkeypatch.setattr(mgr, "_lookup_durable_record", _bypass_lookup)
+
+        async def _op_loser() -> tuple[int, dict[str, Any]]:
+            return 201, {"assessment_id": "44444444-4444-4444-8444-444444444444"}
+
+        loser_outcome = await mgr.execute(
+            claims=claims,
+            idempotency_key="race-key",
+            payload={"confidence": 0.9},
+            target_params={"route": "POST:/v1/risk-assessments"},
+            endpoint="POST:/v1/risk-assessments",
+            operation=_op_loser,
+        )
+        assert loser_outcome.replayed is True
+        assert loser_outcome.status_code == 200
+        assert loser_outcome.response_body == {
+            "assessment_id": "33333333-3333-4333-8333-333333333333"
+        }
+        assert len(db.committed) == 1
+
+        # Also test conflict when losing race submitted a different payload
+        calls = 0
+        with pytest.raises(IdempotencyConflictException) as exc_info:
+            await mgr.execute(
+                claims=claims,
+                idempotency_key="race-key",
+                payload={"confidence": 0.2},
+                target_params={"route": "POST:/v1/risk-assessments"},
+                endpoint="POST:/v1/risk-assessments",
+                operation=_op_loser,
             )
         assert exc_info.value.status_code == 409

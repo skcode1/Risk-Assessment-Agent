@@ -7,12 +7,14 @@ from app.db.models.assessment import RiskAssessmentModel
 from app.db.models.audit import AuditLogModel
 from app.db.models.detection import DetectionModel
 from app.db.models.explanation import RiskExplanationModel
+from app.db.models.idempotency import IdempotencyRecordModel
 from app.db.models.investigation import InvestigationModel
 from app.db.models.policy import PolicyModel
 
 __all__ = [
     "AuditLogModel",
     "DetectionModel",
+    "IdempotencyRecordModel",
     "InvestigationModel",
     "PolicyModel",
     "RiskAssessmentModel",

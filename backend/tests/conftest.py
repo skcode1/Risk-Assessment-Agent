@@ -27,6 +27,7 @@ import app.db.models.assessment
 import app.db.models.audit
 import app.db.models.detection
 import app.db.models.explanation
+import app.db.models.idempotency
 import app.db.models.investigation
 import app.db.models.policy  # noqa: F401
 
@@ -147,8 +148,8 @@ async def _truncate_and_seed_baseline(session: AsyncSession) -> None:
 
     await session.execute(
         text(
-            "TRUNCATE TABLE audit_logs, explanations, risk_assessments, "
-            "investigations, detections RESTART IDENTITY CASCADE;"
+            "TRUNCATE TABLE audit_logs, explanations, idempotency_records, "
+            "risk_assessments, investigations, detections RESTART IDENTITY CASCADE;"
         )
     )
     existing = (
@@ -235,8 +236,8 @@ async def db_session_factory(
                 async with session_factory() as cleanup_session:
                     await cleanup_session.execute(
                         text(
-                            "TRUNCATE TABLE audit_logs, explanations, risk_assessments, "
-                            "investigations, detections RESTART IDENTITY CASCADE;"
+                            "TRUNCATE TABLE audit_logs, explanations, idempotency_records, "
+                            "risk_assessments, investigations, detections RESTART IDENTITY CASCADE;"
                         )
                     )
                     await cleanup_session.commit()

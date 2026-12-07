@@ -30,6 +30,7 @@ from app.core.config import settings
 from app.core.database import get_db_session
 from app.core.redis import get_redis_client
 from app.db.models.assessment import RiskAssessmentModel
+from app.db.models.idempotency import IdempotencyRecordModel
 from app.db.models.policy import PolicyModel
 from app.domain.models.enums import (
     DetectionSeverity,
@@ -68,6 +69,13 @@ class _ConcurrentInMemoryAsyncSession:
         stmt_text = str(statement)
         if "FROM policies" in stmt_text:
             return _FakeScalarResult(first_obj=self.policy_model)
+        if "FROM idempotency_records" in stmt_text:
+            records = [o for o in self.added if isinstance(o, IdempotencyRecordModel)]
+            from tests.security.test_tenant_isolation import _eval_sql_expr
+
+            whereclause = getattr(statement, "whereclause", None)
+            matched = [r for r in records if _eval_sql_expr(whereclause, r)]
+            return _FakeScalarResult(first_obj=matched[0] if matched else None)
         return _FakeScalarResult(scalar_val=0)
 
     def add(self, instance: Any) -> None:

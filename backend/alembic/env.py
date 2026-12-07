@@ -19,6 +19,7 @@ from app.db.models import (  # noqa: F401
     audit,
     detection,
     explanation,
+    idempotency,
     investigation,
     policy,
 )
