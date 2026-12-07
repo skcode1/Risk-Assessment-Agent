@@ -1,4 +1,3 @@
-import hashlib
 import logging
 import re
 from typing import Any
@@ -120,19 +119,6 @@ def redact_dict(
     return result
 
 
-def hash_prompt(prompt: str) -> str:
-    """
-    Generate a SHA-256 hash of the prompt for logging instead of the prompt itself.
-
-    Args:
-        prompt: The prompt text to hash
-
-    Returns:
-        First 16 characters of SHA-256 hash
-    """
-    return hashlib.sha256(prompt.encode()).hexdigest()[:16]
-
-
 class PIIRedactionContext:
     """
     Context manager for automatic PII redaction in logging.
@@ -169,62 +155,3 @@ class PIIRedactionContext:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.logger._log = self.original_log
-
-
-def sanitize_for_llm(
-    data: dict[str, Any], allowed_fields: set[str] | None = None
-) -> dict[str, Any]:
-    """
-    Sanitize data for LLM consumption by removing PII and keeping only allowed fields.
-
-    Args:
-        data: Input data dictionary
-        allowed_fields: Set of field names to allow (if None, uses default allowed fields)
-
-    Returns:
-        Sanitized dictionary safe for LLM consumption
-    """
-    if allowed_fields is None:
-        allowed_fields = {
-            "risk_score",
-            "rating",
-            "components",
-            "source_ip",
-            "event_frequency",
-            "endpoints_touched",
-            "endpoint_class",
-            "historical_incident_count",
-            "severity_hint",
-            "rule_id",
-            "rule_name",
-            "technique_id",
-            "detection_source",
-            "severity",
-            "confidence",
-            "fidelity",
-            "rule_accuracy_hint",
-            "hostname",
-            "username",
-            "source_type",
-        }
-
-    sanitized = {}
-    for key, value in data.items():
-        if key in allowed_fields:
-            if isinstance(value, str):
-                sanitized[key] = redact_pii(value)
-            elif isinstance(value, dict):
-                sanitized[key] = sanitize_for_llm(value, allowed_fields)
-            elif isinstance(value, list):
-                sanitized[key] = [
-                    sanitize_for_llm(item, allowed_fields)
-                    if isinstance(item, dict)
-                    else redact_pii(item)
-                    if isinstance(item, str)
-                    else item
-                    for item in value
-                ]
-            else:
-                sanitized[key] = value
-
-    return sanitized

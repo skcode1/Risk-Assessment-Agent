@@ -12,10 +12,12 @@ import jwt
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import delete, update
 
 # Secret and algorithm configuration for testing token generation
 from app.core.config import settings
-from app.core.database import verify_database_connection
+from app.core.database import async_session_factory, verify_database_connection
+from app.db.models.policy import PolicyModel
 from app.domain.models.enums import RiskCategory
 from app.main import app
 
@@ -195,12 +197,26 @@ class TestPolicyGovernancePermissions:
         )
         headers = {"Authorization": f"Bearer {token}"}
 
-        response = await security_client.post(
-            "/v1/policies",
-            json=sample_policy_payload,
-            headers=headers,
-        )
-        assert response.status_code in (201, 200)
+        try:
+            response = await security_client.post(
+                "/v1/policies",
+                json=sample_policy_payload,
+                headers=headers,
+            )
+            assert response.status_code in (201, 200)
+        finally:
+            async with async_session_factory() as cleanup_session:
+                await cleanup_session.execute(
+                    delete(PolicyModel).where(
+                        PolicyModel.version == str(sample_policy_payload["version"])
+                    )
+                )
+                await cleanup_session.execute(
+                    update(PolicyModel)
+                    .where(PolicyModel.version == "risk-policy-2026-01")
+                    .values(is_active=True)
+                )
+                await cleanup_session.commit()
 
     async def test_admin_cannot_activate_unsupported_weights(
         self,

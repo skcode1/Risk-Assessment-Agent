@@ -2,7 +2,7 @@
 Detection Ingestion and Query API Endpoints.
 Implements POST /api/v1/detections for ingesting raw security detection events
 and sliding-window counter updates, and GET /api/v1/detections/{event_id}
-for event context lookups with strict RBAC scopes and OpenTelemetry tracing.
+for event context lookups with strict RBAC scopes.
 """
 
 import asyncio

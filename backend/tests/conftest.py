@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 import redis.asyncio as aioredis
-from sqlalchemy import select, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -148,9 +148,12 @@ async def _truncate_and_seed_baseline(session: AsyncSession) -> None:
 
     await session.execute(
         text(
-            "TRUNCATE TABLE audit_logs, explanations, idempotency_records, "
+            "TRUNCATE TABLE audit_logs, risk_explanations, idempotency_records, "
             "risk_assessments, investigations, detections RESTART IDENTITY CASCADE;"
         )
+    )
+    await session.execute(
+        delete(PolicyModel).where(PolicyModel.version != "risk-policy-2026-01")
     )
     existing = (
         (
@@ -188,6 +191,8 @@ async def _truncate_and_seed_baseline(session: AsyncSession) -> None:
             updated_at=domain_policy.updated_at,
         )
         session.add(policy_model)
+    elif not existing.is_active:
+        existing.is_active = True
     await session.commit()
 
 
@@ -236,7 +241,7 @@ async def db_session_factory(
                 async with session_factory() as cleanup_session:
                     await cleanup_session.execute(
                         text(
-                            "TRUNCATE TABLE audit_logs, explanations, idempotency_records, "
+                            "TRUNCATE TABLE audit_logs, risk_explanations, idempotency_records, "
                             "risk_assessments, investigations, detections RESTART IDENTITY CASCADE;"
                         )
                     )

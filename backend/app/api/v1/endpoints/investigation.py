@@ -3,7 +3,7 @@ Security Investigation and Asset Reconnaissance API Endpoints.
 Implements POST /api/v1/investigations for ingesting correlated investigation telemetry,
 GET /api/v1/investigations/{investigation_id} for investigation forensic lookups,
 and GET /api/v1/investigations/correlation/{correlation_id} with strict RBAC enforcement,
-OpenTelemetry distributed tracing, and transactional DB persistence.
+and transactional DB persistence.
 """
 
 from typing import Annotated

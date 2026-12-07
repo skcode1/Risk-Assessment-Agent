@@ -244,25 +244,6 @@ class SecuritySettings(BaseSettings):
     )
 
 
-class LLMSettings(BaseSettings):
-    """Constrained Explainable AI (XAI) runtime settings."""
-
-    LLM_PROVIDER: str = "openai"
-    OPENAI_API_KEY: SecretStr = SecretStr("")
-    OPENAI_MODEL: str = "gpt-4o"
-    ANTHROPIC_API_KEY: SecretStr = SecretStr("")
-    ANTHROPIC_MODEL: str = "claude-3-5-sonnet-20241022"
-    TEMPERATURE: float = 0.0
-    MAX_TOKENS: int = 1024
-    LLM_REQUEST_TIMEOUT: float = 30.0
-    LLM_MAX_RETRIES: int = 3
-
-    model_config = SettingsConfigDict(
-        env_file=ENV_FILES,
-        extra="ignore",
-    )
-
-
 class Settings(BaseSettings):
     """Unified Application Settings."""
 
@@ -271,7 +252,6 @@ class Settings(BaseSettings):
     db: DatabaseSettings = Field(default_factory=DatabaseSettings)
     redis: RedisSettings = Field(default_factory=RedisSettings)
     opensearch: OpenSearchSettings = Field(default_factory=OpenSearchSettings)
-    llm: LLMSettings = Field(default_factory=LLMSettings)
 
     model_config = SettingsConfigDict(
         env_file=ENV_FILES,

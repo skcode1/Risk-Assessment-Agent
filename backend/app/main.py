@@ -33,7 +33,6 @@ from app.core.redis import (
     init_redis_client,
     verify_redis_connection,
 )
-from app.core.telemetry import setup_telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -241,21 +240,6 @@ def create_app() -> FastAPI:
         MaxRequestBodySizeMiddleware,
         max_bytes=MAX_REQUEST_BODY_BYTES,
     )
-
-    # Always initialize telemetry; OTEL_EXPORTER_OTLP_ENDPOINT configures the exporter
-    otlp_endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
-    try:
-        setup_telemetry(app=app, otlp_endpoint=otlp_endpoint)
-        if otlp_endpoint:
-            logger.info(
-                "OpenTelemetry tracing registered for endpoint: %s", otlp_endpoint
-            )
-        else:
-            logger.info(
-                "OpenTelemetry tracing initialized (no OTLP exporter configured)"
-            )
-    except Exception as exc:
-        logger.warning("Telemetry setup deferred or skipped: %s", exc)
 
     register_exception_handlers(app)
 
