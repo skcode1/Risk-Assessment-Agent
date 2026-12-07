@@ -33,9 +33,19 @@ jobs:
       - name: Install dependencies
         run: |
           cd backend
-          python -m pip install --upgrade "pip>=26.3" "setuptools>=84.1.0"
-          pip install --prefer-binary ruff mypy
-          pip install --prefer-binary -r requirements.txt
+          python -m pip install --upgrade "pip>=26.3" "setuptools>=84.1.0" "wheel>=0.45.1"
+          pip install --prefer-binary ruff mypy "pip-audit>=2.10.1"
+          pip install --prefer-binary -r requirements.txt -r app/requirements.txt
+
+      - name: Verify dependency compatibility
+        run: |
+          cd backend
+          pip check
+
+      - name: Run blocking pip-audit dependency scan
+        run: |
+          cd backend
+          pip-audit --local --strict --progress-spinner off --desc on
 
       - name: Run Ruff Check
         run: |
@@ -50,6 +60,7 @@ jobs:
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest
+    needs: [lint]
     timeout-minutes: 5
     steps:
       - name: Checkout repository
@@ -77,6 +88,7 @@ jobs:
   integration-tests:
     name: Integration Tests
     runs-on: ubuntu-latest
+    needs: [lint]
     timeout-minutes: 5
     services:
       postgres:
@@ -137,6 +149,7 @@ jobs:
   security-tests:
     name: Security Tests
     runs-on: ubuntu-latest
+    needs: [lint]
     timeout-minutes: 5
     services:
       postgres:

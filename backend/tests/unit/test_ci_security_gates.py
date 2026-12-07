@@ -129,3 +129,81 @@ class TestCIWorkflowSecurityGates:
         assert dockerfile_text.count("apt-get upgrade -y") >= 2
         assert "pip>=26.3" in dockerfile_text
         assert "setuptools>=84.1.0" in dockerfile_text
+
+    def test_blocking_pip_audit_and_downstream_job_gating(self) -> None:
+        workflow = _load_ci_workflow()
+        jobs = workflow.get("jobs", {})
+
+        audit_jobs: list[str] = []
+        for job_name, job_def in jobs.items():
+            steps = job_def.get("steps", [])
+            pip_audit_idx: int | None = None
+            install_reqs_idx: int | None = None
+            has_pip_check = False
+
+            for idx, step in enumerate(steps):
+                if not isinstance(step, dict):
+                    continue
+                run_cmd = str(step.get("run", ""))
+                if "requirements.txt" in run_cmd and "app/requirements.txt" in run_cmd:
+                    install_reqs_idx = idx
+                if "pip check" in run_cmd:
+                    has_pip_check = True
+                if any(
+                    line.strip().startswith(("pip-audit", "./venv/bin/pip-audit"))
+                    for line in run_cmd.splitlines()
+                ):
+                    assert step.get("continue-on-error") is not True, (
+                        f"pip-audit step in '{job_name}' must not set continue-on-error: true"
+                    )
+                    assert "|| true" not in run_cmd, (
+                        f"pip-audit step in '{job_name}' must never suppress failures with '|| true'"
+                    )
+                    assert "--local" in run_cmd and "--strict" in run_cmd, (
+                        f"pip-audit step in '{job_name}' must audit the full installed environment (--local --strict)"
+                    )
+                    assert " -r " not in f" {run_cmd} ", (
+                        f"pip-audit step in '{job_name}' must audit installed environment, not -r manifest only"
+                    )
+                    pip_audit_idx = idx
+
+            if pip_audit_idx is not None:
+                assert (
+                    install_reqs_idx is not None and install_reqs_idx < pip_audit_idx
+                ), (
+                    f"Both requirements.txt and app/requirements.txt must be installed before pip-audit in '{job_name}'"
+                )
+                assert has_pip_check, f"Expected pip check in '{job_name}'."
+                audit_jobs.append(job_name)
+
+        assert audit_jobs, "Expected at least one blocking pip-audit job in ci.yml."
+        audit_job = audit_jobs[0]
+
+        def _transitively_depends_on(job_id: str, target_id: str) -> bool:
+            visited: set[str] = set()
+            stack = [job_id]
+            while stack:
+                curr = stack.pop()
+                if curr in visited:
+                    continue
+                visited.add(curr)
+                raw_needs = jobs.get(curr, {}).get("needs", [])
+                needs_list = (
+                    [raw_needs] if isinstance(raw_needs, str) else list(raw_needs)
+                )
+                if target_id in needs_list:
+                    return True
+                stack.extend(needs_list)
+            return False
+
+        for downstream in (
+            "unit-tests",
+            "integration-tests",
+            "security-tests",
+            "container",
+            "deploy-staging",
+        ):
+            assert downstream in jobs, f"Expected job '{downstream}' in ci.yml."
+            assert _transitively_depends_on(downstream, audit_job), (
+                f"Job '{downstream}' must depend (directly or transitively) on '{audit_job}'."
+            )
