@@ -355,7 +355,7 @@ def canonical_spec_payload() -> dict[str, Any]:
             "source_type": DetectionSourceType.EDR.value,
             "severity": DetectionSeverity.HIGH.value,
             "metrics": {
-                "confidence": 90.0,
+                "confidence": 0.9,
                 "fidelity": 1.0,
                 "rule_accuracy_hint": 95.0,
             },

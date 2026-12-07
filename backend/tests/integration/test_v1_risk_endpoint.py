@@ -1,0 +1,417 @@
+"""
+Integration tests for the V1 Risk Assessment endpoint (`POST /v1/risk-assessments`).
+
+Exercises the full FastAPI ASGI stack (authentication, Pydantic v2 validation,
+explicit V1 adapters, DeterministicRiskScoringKernel, DynamicRiskCategoryResolver,
+ScoringInvariantVerifier, Redis idempotency caching, and V1 response serialization)
+using lightweight in-process async DB and Redis doubles.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
+from typing import Any, Self
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from jose import jwt
+
+from app.core.config import settings
+from app.core.database import get_db_session
+from app.core.redis import get_redis_client
+from app.db.models.assessment import RiskAssessmentModel
+from app.db.models.policy import PolicyModel
+from app.domain.models.enums import (
+    DetectionSeverity,
+    DetectionSourceType,
+    EndpointClass,
+    RiskCategory,
+)
+from app.domain.models.policy import RiskPolicy
+from app.main import app
+
+
+class _FakeScalarResult:
+    def __init__(self, first_obj: Any = None, scalar_val: Any = 0) -> None:
+        self._first = first_obj
+        self._scalar = scalar_val
+
+    def scalars(self) -> Self:
+        return self
+
+    def first(self) -> Any:
+        return self._first
+
+    def scalar_one(self) -> Any:
+        return self._scalar
+
+
+class _InMemoryAsyncSession:
+    """Minimal AsyncSession double serving the active baseline PolicyModel."""
+
+    def __init__(self, policy_model: PolicyModel) -> None:
+        self.policy_model = policy_model
+        self.added: list[Any] = []
+
+    async def execute(self, statement: Any) -> _FakeScalarResult:
+        stmt_text = str(statement)
+        if "FROM policies" in stmt_text:
+            return _FakeScalarResult(first_obj=self.policy_model)
+        return _FakeScalarResult(scalar_val=0)
+
+    def add_all(self, instances: list[Any]) -> None:
+        self.added.extend(instances)
+
+    async def flush(self) -> None:
+        now = datetime.now(UTC)
+        for obj in self.added:
+            if isinstance(obj, RiskAssessmentModel) and obj.created_at is None:
+                obj.created_at = now
+
+
+class _FakePipeline:
+    def __init__(self, redis_store: _InMemoryAsyncRedis) -> None:
+        self._store = redis_store
+        self._ops: list[tuple[str, str]] = []
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+    def zremrangebyscore(self, key: str, min_score: Any, max_score: Any) -> None:
+        self._ops.append(("zremrangebyscore", key))
+
+    def zcard(self, key: str) -> None:
+        self._ops.append(("zcard", key))
+
+    async def execute(self) -> list[int]:
+        results: list[int] = []
+        for op, key in self._ops:
+            if op == "zremrangebyscore":
+                results.append(0)
+            elif op == "zcard":
+                results.append(self._store.zset_counts.get(key, 0))
+        return results
+
+
+class _InMemoryAsyncRedis:
+    def __init__(self) -> None:
+        self.kv: dict[str, str] = {}
+        self.zset_counts: dict[str, int] = {}
+
+    async def set(
+        self,
+        key: str,
+        value: str,
+        ex: int | None = None,
+        nx: bool = False,
+    ) -> bool:
+        if nx and key in self.kv:
+            return False
+        self.kv[key] = value
+        return True
+
+    async def get(self, key: str) -> str | None:
+        return self.kv.get(key)
+
+    async def delete(self, key: str) -> int:
+        return 1 if self.kv.pop(key, None) is not None else 0
+
+    def pipeline(self, transaction: bool = True) -> _FakePipeline:
+        return _FakePipeline(self)
+
+
+def _build_seed_policy_model() -> PolicyModel:
+    domain_policy = RiskPolicy.create_spec_default(version="risk-policy-2026-01")
+    return PolicyModel(
+        policy_id=domain_policy.policy_id,
+        name=domain_policy.name,
+        version=domain_policy.version,
+        description=domain_policy.description,
+        is_active=True,
+        weight_behavior=domain_policy.weights.behavior,
+        weight_frequency=domain_policy.weights.frequency,
+        weight_sensitivity=domain_policy.weights.sensitivity,
+        weight_history=domain_policy.weights.history,
+        thresholds_config=domain_policy.thresholds.to_dict(),
+        endpoint_class_weights={
+            ep.value: float(wt)
+            for ep, wt in domain_policy.endpoint_class_weights.items()
+        },
+        metadata_info={"seeded_by": "test_v1_risk_endpoint"},
+        created_by="system:test",
+        created_at=domain_policy.created_at,
+        updated_at=domain_policy.updated_at,
+    )
+
+
+def _v1_payload(
+    *,
+    confidence: Any = 0.9,
+    confidence_unit: str | None = None,
+) -> dict[str, Any]:
+    event_id = str(uuid4())
+    correlation_id = str(uuid4())
+    metrics: dict[str, Any] = {
+        "confidence": confidence,
+        "fidelity": 1.0,
+        "rule_accuracy_hint": 95.0,
+    }
+    if confidence_unit is not None:
+        metrics["confidence_unit"] = confidence_unit
+
+    return {
+        "detection_event": {
+            "event_id": event_id,
+            "correlation_id": correlation_id,
+            "source_type": DetectionSourceType.EDR.value,
+            "severity": DetectionSeverity.HIGH.value,
+            "metrics": metrics,
+            "context": {
+                "rule_id": "RULE-V1-INT-001",
+                "rule_name": "Credential Dumping Activity",
+                "source_ip": "1.2.3.4",
+            },
+        },
+        "investigation_result": {
+            "detection_event_id": event_id,
+            "correlation_id": correlation_id,
+            "telemetry": {
+                "event_frequency": 17,
+                "endpoints_touched": 4,
+                "endpoint_class": EndpointClass.DATABASE_SERVER.value,
+                "historical_incident_count": 3,
+                "severity_hint": 80.0,
+            },
+            "touched_endpoints_detail": [
+                {
+                    "endpoint_id": "SRV-DB-PROD-01",
+                    "endpoint_class": EndpointClass.DATABASE_SERVER.value,
+                    "is_compromised": True,
+                }
+            ],
+        },
+    }
+
+
+@pytest_asyncio.fixture
+async def v1_client() -> AsyncGenerator[AsyncClient, None]:
+    db_session = _InMemoryAsyncSession(_build_seed_policy_model())
+    redis_client = _InMemoryAsyncRedis()
+
+    async def _override_db() -> AsyncGenerator[_InMemoryAsyncSession, None]:
+        yield db_session
+
+    async def _override_redis() -> AsyncGenerator[_InMemoryAsyncRedis, None]:
+        yield redis_client
+
+    previous = app.dependency_overrides.copy()
+    app.dependency_overrides[get_db_session] = _override_db
+    app.dependency_overrides[get_redis_client] = _override_redis
+
+    now = datetime.now(UTC)
+    token = jwt.encode(
+        {
+            "sub": "00000000-0000-0000-0000-000000000001",
+            "preferred_username": "v1_tester",
+            "roles": ["ROLE_SECURITY_ADMIN"],
+            "scope": "assessments:read assessments:write",
+            "iat": int(now.timestamp()),
+            "exp": int(now.timestamp()) + 3600,
+        },
+        settings.security.JWT_SECRET_KEY.get_secret_value(),
+        algorithm=settings.security.JWT_ALGORITHM,
+    )
+
+    transport = ASGITransport(app=app)
+    try:
+        async with AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous)
+
+
+@pytest.mark.asyncio
+class TestV1RiskAssessmentEndpointContract:
+    """End-to-end V1 endpoint validation, scoring, and response contract checks."""
+
+    async def test_valid_canonical_v1_payload_and_response_contract(
+        self, v1_client: AsyncClient
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        idemp_key = f"v1-idemp-{uuid4()}"
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": idemp_key},
+        )
+        assert resp.status_code == 201, resp.text
+        data = resp.json()
+
+        expected_keys = {
+            "assessment_id",
+            "correlation_id",
+            "detection_id",
+            "investigation_id",
+            "policy_id",
+            "source_ip",
+            "risk_score",
+            "rating",
+            "components",
+            "applied_policy",
+            "created_at",
+        }
+        assert set(data.keys()) == expected_keys
+        assert data["source_ip"] == "1.2.3.4"
+        assert data["risk_score"] == 83.5
+        assert data["rating"] == RiskCategory.HIGH.value
+        assert data["components"] == {
+            "behavior": 90.0,
+            "frequency": 85.0,
+            "sensitivity": 80.0,
+            "history": 60.0,
+        }
+        assert set(data["applied_policy"].keys()) == {
+            "policy_id",
+            "version",
+            "weights",
+            "thresholds",
+        }
+        assert data["applied_policy"]["version"] == "risk-policy-2026-01"
+
+        # Ensure internal-only domain/ORM attributes never leak
+        for internal_field in (
+            "status",
+            "explanation_id",
+            "evidence_keys",
+            "computed_at",
+            "detection_event_id",
+            "components_snapshot",
+            "applied_policy_snapshot",
+            "override_score",
+        ):
+            assert internal_field not in data
+
+        # Idempotent replay returns HTTP 200 with identical V1 contract
+        replay = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": idemp_key},
+        )
+        assert replay.status_code == 200
+        assert replay.json() == data
+
+    @pytest.mark.parametrize("boundary_conf", [0.0, 0.5, 1.0])
+    async def test_confidence_boundary_values_pass(
+        self, v1_client: AsyncClient, boundary_conf: float
+    ) -> None:
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=_v1_payload(confidence=boundary_conf),
+            headers={"Idempotency-Key": f"v1-bound-{uuid4()}"},
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["components"]["behavior"] == round(boundary_conf * 100.0, 1)
+
+    async def test_explicit_percentage_discriminator_converts_cleanly(
+        self, v1_client: AsyncClient
+    ) -> None:
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=_v1_payload(confidence=90.0, confidence_unit="percentage"),
+            headers={"Idempotency-Key": f"v1-pct-{uuid4()}"},
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["risk_score"] == 83.5
+        assert resp.json()["components"]["behavior"] == 90.0
+
+    @pytest.mark.parametrize(
+        "invalid_conf",
+        [-0.01, -1.0, 1.0001, 85.0, 100.0, 150.0, True, False, "high"],
+    )
+    async def test_rejects_out_of_range_ambiguous_and_coerced_confidence_with_422(
+        self, v1_client: AsyncClient, invalid_conf: Any
+    ) -> None:
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=_v1_payload(confidence=invalid_conf),
+            headers={"Idempotency-Key": f"v1-bad-{uuid4()}"},
+        )
+        assert resp.status_code == 422, (
+            f"Expected HTTP 422 for confidence={invalid_conf!r}, got {resp.status_code}: {resp.text}"
+        )
+
+    @pytest.mark.parametrize("non_finite_val", [float("nan"), float("inf")])
+    async def test_rejects_non_finite_confidence_with_422(
+        self, v1_client: AsyncClient, non_finite_val: float
+    ) -> None:
+        raw_body = json.dumps(
+            _v1_payload(confidence=non_finite_val),
+            allow_nan=True,
+        ).encode("utf-8")
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            content=raw_body,
+            headers={
+                "Content-Type": "application/json",
+                "Idempotency-Key": f"v1-nan-{uuid4()}",
+            },
+        )
+        assert resp.status_code == 422, resp.text
+
+    async def test_rejects_unknown_extra_fields_with_422(
+        self, v1_client: AsyncClient
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        payload["unexpected_extra"] = "reject-me"
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-extra-{uuid4()}"},
+        )
+        assert resp.status_code == 422
+
+    async def test_rejects_mismatched_correlation_id_with_422(
+        self, v1_client: AsyncClient
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        payload["investigation_result"]["correlation_id"] = str(uuid4())
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-corr-{uuid4()}"},
+        )
+        assert resp.status_code == 422
+        body = resp.json()
+        assert body["error_code"] == "V1_ADAPTER_VALIDATION_ERROR"
+        assert body["context"]["field"] == "investigation_result.correlation_id"
+
+    async def test_rejects_missing_source_ip_with_422(
+        self, v1_client: AsyncClient
+    ) -> None:
+        payload = _v1_payload(confidence=0.9)
+        del payload["detection_event"]["context"]["source_ip"]
+
+        resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=payload,
+            headers={"Idempotency-Key": f"v1-ip-{uuid4()}"},
+        )
+        assert resp.status_code == 422
+        body = resp.json()
+        assert body["error_code"] == "V1_ADAPTER_VALIDATION_ERROR"
+        assert body["context"]["field"] == "detection_event.context.source_ip"

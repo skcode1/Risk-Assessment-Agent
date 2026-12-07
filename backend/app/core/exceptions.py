@@ -1,3 +1,4 @@
+import math
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -5,6 +6,17 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    """Recursively convert non-finite floats (NaN, Inf, -Inf) to strings for JSONResponse."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(item) for item in value]
+    return value
 
 
 class BaseAppException(Exception):
@@ -137,27 +149,29 @@ async def value_error_handler(_: Request, exc: ValueError) -> JSONResponse:
 async def validation_exception_handler(
     _: Request, exc: RequestValidationError
 ) -> JSONResponse:
+    encoded_errors = _sanitize_json_value(jsonable_encoder(exc.errors()))
     return JSONResponse(
         status_code=422,
         content={
             "error_code": "REQUEST_VALIDATION_ERROR",
             "message": "Validation failed for request parameters or body.",
             "status_code": 422,
-            # jsonable_encoder handles non-serializable ctx values such as the
-            # raw ValueError embedded by pydantic in value_error details.
-            "context": {"errors": jsonable_encoder(exc.errors())},
+            # jsonable_encoder + _sanitize_json_value handles non-serializable ctx
+            # values and non-finite floats (NaN/Inf/-Inf).
+            "context": {"errors": encoded_errors},
         },
     )
 
 
 async def pydantic_validation_handler(_: Request, exc: ValidationError) -> JSONResponse:
+    encoded_errors = _sanitize_json_value(jsonable_encoder(exc.errors()))
     return JSONResponse(
         status_code=422,
         content={
             "error_code": "MODEL_VALIDATION_ERROR",
             "message": "Data failed entity schema constraints.",
             "status_code": 422,
-            "context": {"errors": jsonable_encoder(exc.errors())},
+            "context": {"errors": encoded_errors},
         },
     )
 

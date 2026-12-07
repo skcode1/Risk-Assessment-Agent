@@ -22,9 +22,18 @@ from fastapi import (
     Response,
     status,
 )
+from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.adapters import (
+    V1AdapterValidationError,
+    V1RiskAssessmentRequest,
+    V1RiskAssessmentResponse,
+    to_domain_detection,
+    to_domain_investigation,
+    to_v1_risk_response,
+)
 from app.core.database import get_db_session
 from app.core.exceptions import (
     AssessmentNotFoundException,
@@ -36,10 +45,8 @@ from app.core.telemetry import get_tracer
 from app.db.models.assessment import RiskAssessmentModel
 from app.db.models.audit import AuditLogModel
 from app.schemas.assessment import (
-    AssessmentCreateRequest,
     AssessmentDetailResponse,
     AssessmentOverrideRequest,
-    AssessmentResponse,
 )
 from app.services.risk_service import RiskOrchestrationService
 
@@ -67,12 +74,12 @@ async def list_risk_assessments(
 
 @router.post(
     "",
-    response_model=AssessmentResponse,
+    response_model=V1RiskAssessmentResponse,
     status_code=status.HTTP_201_CREATED,
     summary="Evaluate Cyber Risk Assessment",
 )
 async def evaluate_risk_assessment(
-    request: AssessmentCreateRequest,
+    request: V1RiskAssessmentRequest,
     response: Response,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     redis: Annotated[aioredis.Redis, Depends(get_redis_client)],
@@ -88,13 +95,40 @@ async def evaluate_risk_assessment(
         str | None,
         Query(description="Specific immutable risk policy version to evaluate against"),
     ] = None,
-) -> AssessmentResponse:
-    """Executes deterministic scoring with Redis idempotency locking."""
+) -> V1RiskAssessmentResponse | JSONResponse:
+    """Executes deterministic scoring via explicit V1 schema adapters and Redis idempotency locking."""
     with tracer.start_as_current_span("endpoints.evaluate_risk_assessment") as span:
         span.set_attribute("actor_sub", claims.sub)
-        detection_event_obj = request.detection_event
-        corr_id = getattr(detection_event_obj, "correlation_id", "unknown")
-        span.set_attribute("correlation_id", str(corr_id))
+        span.set_attribute(
+            "correlation_id", str(request.detection_event.correlation_id)
+        )
+
+        try:
+            detection_domain = to_domain_detection(
+                request.detection_event,
+                fallback_source_ip=request.source_ip,
+            )
+            if not detection_domain.context.source_ip:
+                raise V1AdapterValidationError(
+                    field="detection_event.context.source_ip",
+                    invalid_value=None,
+                    expected="non-empty IPv4 or IPv6 source_ip (on context.source_ip or top-level source_ip)",
+                )
+            expected_event_id = (
+                detection_domain.event_id
+                if request.detection_event.event_id is not None
+                else None
+            )
+            investigation_domain = to_domain_investigation(
+                request.investigation_result,
+                expected_detection_event_id=expected_event_id,
+                expected_correlation_id=detection_domain.correlation_id,
+            )
+        except V1AdapterValidationError as exc:
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                content=exc.to_dict(),
+            )
 
         redis_lock_key = f"idemp:{idempotency_key}" if idempotency_key else None
         lock_acquired = False
@@ -106,7 +140,7 @@ async def evaluate_risk_assessment(
                 cached_payload = await redis.get(redis_lock_key)
                 if cached_payload and cached_payload != "PROCESSING":
                     response.status_code = status.HTTP_200_OK
-                    return AssessmentResponse.model_validate_json(cached_payload)
+                    return V1RiskAssessmentResponse.model_validate_json(cached_payload)
                 raise IdempotencyConflictException(idempotency_key=str(idempotency_key))
             lock_acquired = True
 
@@ -116,16 +150,30 @@ async def evaluate_risk_assessment(
                 redis_client=redis,
             )
 
-            result: AssessmentResponse = await risk_service.assess_risk(
-                request=request,
+            assessment_domain, assessment_model = await risk_service.assess_domain_risk(
+                detection=detection_domain,
+                investigation=investigation_domain,
                 policy_version=policy_version,
             )
 
+            v1_result = to_v1_risk_response(
+                assessment_domain,
+                policy_id=assessment_model.policy_id,
+                created_at=assessment_model.created_at,
+            )
+
             if redis_lock_key and lock_acquired:
-                await redis.set(redis_lock_key, result.model_dump_json(), ex=3600)
+                await redis.set(redis_lock_key, v1_result.model_dump_json(), ex=3600)
 
-            return result
+            return v1_result
 
+        except V1AdapterValidationError as exc:
+            if redis_lock_key and lock_acquired:
+                await redis.delete(redis_lock_key)
+            return JSONResponse(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                content=exc.to_dict(),
+            )
         except Exception:
             if redis_lock_key and lock_acquired:
                 await redis.delete(redis_lock_key)

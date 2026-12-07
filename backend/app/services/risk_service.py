@@ -106,32 +106,28 @@ class RiskOrchestrationService:
         self.kernel = scoring_kernel or DeterministicRiskScoringKernel()
         self.verifier = invariant_verifier or ScoringInvariantVerifier()
 
-    async def assess_risk(
+    async def assess_domain_risk(
         self,
-        request: AssessmentCreateRequest,
+        *,
+        detection: DetectionEvent,
+        investigation: InvestigationResult,
         policy_version: str | None = None,
-    ) -> AssessmentResponse:
-        """Enrich, score, verify, and flush a risk assessment."""
+    ) -> tuple[RiskAssessment, RiskAssessmentModel]:
+        """Enrich, score, verify, and persist domain detection/investigation entities."""
         start_time = time.perf_counter()
 
         with tracer.start_as_current_span(
-            "risk_orchestration_service.assess_risk"
+            "risk_orchestration_service.assess_domain_risk"
         ) as span:
-            detection_domain = self._map_detection_request_to_domain(request)
-            investigation_domain = self._map_investigation_request_to_domain(
-                request,
-                detection_domain.event_id,
-            )
-
-            correlation_id = detection_domain.correlation_id
-            source_ip = detection_domain.context.source_ip
+            correlation_id = detection.correlation_id
+            source_ip = detection.context.source_ip
 
             span.set_attribute("correlation_id", str(correlation_id))
             span.set_attribute("source_ip", str(source_ip))
 
             enriched_investigation = await self._enrich_telemetry(
-                detection=detection_domain,
-                investigation=investigation_domain,
+                detection=detection,
+                investigation=investigation,
             )
 
             policy_domain, policy_model = await self._load_policy(
@@ -141,13 +137,13 @@ class RiskOrchestrationService:
 
             try:
                 self.verifier.verify_inputs(
-                    detection=detection_domain,
+                    detection=detection,
                     investigation=enriched_investigation,
                     policy=policy_domain,
                 )
 
                 assessment_domain: RiskAssessment = self.kernel.evaluate(
-                    detection=detection_domain,
+                    detection=detection,
                     investigation=enriched_investigation,
                     policy=policy_domain,
                     runtime_parameters=SPEC_RUNTIME_PARAMETERS,
@@ -175,7 +171,7 @@ class RiskOrchestrationService:
                 ) from exc
 
             assessment_model = await self._persist_records(
-                detection_domain=detection_domain,
+                detection_domain=detection,
                 investigation_domain=enriched_investigation,
                 assessment_domain=assessment_domain,
                 policy_model=policy_model,
@@ -196,6 +192,25 @@ class RiskOrchestrationService:
                 {"category": assessment_domain.rating.value},
             )
 
+            return assessment_domain, assessment_model
+
+    async def assess_risk(
+        self,
+        request: AssessmentCreateRequest,
+        policy_version: str | None = None,
+    ) -> AssessmentResponse:
+        """Enrich, score, verify, and flush a risk assessment."""
+        with tracer.start_as_current_span("risk_orchestration_service.assess_risk"):
+            detection_domain = self._map_detection_request_to_domain(request)
+            investigation_domain = self._map_investigation_request_to_domain(
+                request,
+                detection_domain.event_id,
+            )
+            assessment_domain, assessment_model = await self.assess_domain_risk(
+                detection=detection_domain,
+                investigation=investigation_domain,
+                policy_version=policy_version,
+            )
             return AssessmentResponse.from_domain_and_model(
                 assessment=assessment_domain,
                 assessment_model=assessment_model,
@@ -211,7 +226,7 @@ class RiskOrchestrationService:
         current_frequency = investigation.telemetry.event_frequency
         current_history = investigation.telemetry.historical_incident_count
 
-        if self.redis is not None:
+        if self.redis is not None and source_ip is not None:
             try:
                 redis_key = f"counter:{source_ip}:events"
                 window_seconds = getattr(settings.app, "SLIDING_WINDOW_SECONDS", 3600)
@@ -237,7 +252,11 @@ class RiskOrchestrationService:
                     exc_info=True,
                 )
 
-        history_count = await self._query_incident_history(source_ip)
+        history_count = (
+            await self._query_incident_history(source_ip)
+            if source_ip is not None
+            else 0
+        )
         final_history = max(current_history, history_count)
 
         enriched_telemetry = InvestigationTelemetry(
@@ -249,10 +268,15 @@ class RiskOrchestrationService:
         )
 
         return InvestigationResult(
+            investigation_id=investigation.investigation_id,
             detection_event_id=investigation.detection_event_id,
             correlation_id=investigation.correlation_id,
             telemetry=enriched_telemetry,
             touched_endpoints=investigation.touched_endpoints,
+            mitre_attack_techniques=investigation.mitre_attack_techniques,
+            evidence_summary=investigation.evidence_summary,
+            investigated_at=investigation.investigated_at,
+            created_at=investigation.created_at,
         )
 
     async def _query_incident_history(self, source_ip: str) -> int:
@@ -512,13 +536,14 @@ class RiskOrchestrationService:
             {
                 "endpoint_id": endpoint.endpoint_id,
                 "endpoint_class": endpoint.endpoint_class.value,
+                "ip_address": endpoint.ip_address,
                 "is_compromised": endpoint.is_compromised,
             }
             for endpoint in investigation_domain.touched_endpoints
         ]
 
         investigation_model = InvestigationModel(
-            investigation_id=uuid4(),
+            investigation_id=investigation_domain.investigation_id,
             detection_event_id=detection_domain.event_id,
             correlation_id=investigation_domain.correlation_id,
             event_frequency=(investigation_domain.telemetry.event_frequency),
