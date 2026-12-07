@@ -26,7 +26,7 @@ try:
 except ImportError:
     AsyncOpenSearch = None
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.adapters import (
@@ -106,9 +106,13 @@ class RiskOrchestrationService:
         *,
         detection: DetectionEvent,
         investigation: InvestigationResult | None,
+        tenant_id: str,
         policy_version: str | None = None,
     ) -> tuple[RiskAssessment, RiskAssessmentModel]:
         """Enrich, score, verify, and persist domain detection/investigation entities."""
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
+            raise ValueError("Mandatory tenant_id must be a non-empty string.")
+        scoped_tenant = tenant_id.strip()
         start_time = time.perf_counter()
 
         try:
@@ -131,16 +135,19 @@ class RiskOrchestrationService:
             correlation_id = detection.correlation_id
             source_ip = detection.context.source_ip
 
+            span.set_attribute("tenant_id", scoped_tenant)
             span.set_attribute("correlation_id", str(correlation_id))
             span.set_attribute("source_ip", str(source_ip))
 
             enriched_investigation = await self._enrich_telemetry(
                 detection=detection,
                 investigation=investigation,
+                tenant_id=scoped_tenant,
             )
 
             policy_domain, policy_model = await self._load_policy(
                 policy_version=policy_version,
+                tenant_id=scoped_tenant,
             )
             span.set_attribute("policy_version", policy_domain.version)
 
@@ -189,6 +196,7 @@ class RiskOrchestrationService:
                 investigation_domain=enriched_investigation,
                 assessment_domain=assessment_domain,
                 policy_model=policy_model,
+                tenant_id=scoped_tenant,
             )
 
             duration_ms = (time.perf_counter() - start_time) * 1000.0
@@ -212,6 +220,8 @@ class RiskOrchestrationService:
         self,
         request: AssessmentCreateRequest,
         policy_version: str | None = None,
+        *,
+        tenant_id: str,
     ) -> AssessmentResponse:
         """Enrich, score, verify, and flush a risk assessment."""
         with tracer.start_as_current_span("risk_orchestration_service.assess_risk"):
@@ -223,6 +233,7 @@ class RiskOrchestrationService:
             assessment_domain, assessment_model = await self.assess_domain_risk(
                 detection=detection_domain,
                 investigation=investigation_domain,
+                tenant_id=tenant_id,
                 policy_version=policy_version,
             )
             return AssessmentResponse.from_domain_and_model(
@@ -234,6 +245,8 @@ class RiskOrchestrationService:
         self,
         detection: DetectionEvent,
         investigation: InvestigationResult,
+        *,
+        tenant_id: str,
     ) -> InvestigationResult:
         """Enrich supplied telemetry with available external history."""
         source_ip = detection.context.source_ip
@@ -242,7 +255,7 @@ class RiskOrchestrationService:
 
         if self.redis is not None and source_ip is not None:
             try:
-                redis_key = f"counter:{source_ip}:events"
+                redis_key = f"counter:{tenant_id}:{source_ip}:events"
                 window_seconds = getattr(settings.app, "SLIDING_WINDOW_SECONDS", 3600)
                 minimum_timestamp = time.time() - float(window_seconds)
 
@@ -267,7 +280,7 @@ class RiskOrchestrationService:
                 )
 
         history_count = (
-            await self._query_incident_history(source_ip)
+            await self._query_incident_history(source_ip, tenant_id=tenant_id)
             if source_ip is not None
             else 0
         )
@@ -293,14 +306,15 @@ class RiskOrchestrationService:
             created_at=investigation.created_at,
         )
 
-    async def _query_incident_history(self, source_ip: str) -> int:
-        """Query historical high-risk incidents, with a database fallback."""
+    async def _query_incident_history(self, source_ip: str, *, tenant_id: str) -> int:
+        """Query historical high-risk incidents scoped strictly to `tenant_id`."""
         if self.opensearch is not None:
             try:
                 query: dict[str, Any] = {
                     "query": {
                         "bool": {
                             "must": [
+                                {"term": {"tenant_id.keyword": tenant_id}},
                                 {"term": {"source_ip.keyword": source_ip}},
                                 {
                                     "terms": {
@@ -330,6 +344,7 @@ class RiskOrchestrationService:
 
         statement = (
             select(func.count(RiskAssessmentModel.assessment_id))
+            .where(RiskAssessmentModel.tenant_id == tenant_id)
             .where(RiskAssessmentModel.source_ip == source_ip)
             .where(
                 RiskAssessmentModel.rating.in_(
@@ -455,15 +470,25 @@ class RiskOrchestrationService:
     async def _load_policy(
         self,
         policy_version: str | None = None,
+        *,
+        tenant_id: str | None = None,
     ) -> tuple[RiskPolicy, PolicyModel]:
-        """Load the requested or active policy from PostgreSQL."""
+        """Load the requested or active policy scoped to `tenant_id` (or global baseline)."""
         statement = select(PolicyModel)
+        if tenant_id is not None:
+            statement = statement.where(
+                or_(
+                    PolicyModel.tenant_id == tenant_id,
+                    PolicyModel.tenant_id.is_(None),
+                )
+            )
 
         if policy_version:
             statement = statement.where(PolicyModel.version == policy_version)
         else:
             statement = statement.where(PolicyModel.is_active.is_(True)).order_by(
-                PolicyModel.created_at.desc()
+                PolicyModel.tenant_id.asc().nulls_last(),
+                PolicyModel.created_at.desc(),
             )
 
         result = await self.db.execute(statement)
@@ -516,6 +541,8 @@ class RiskOrchestrationService:
         investigation_domain: InvestigationResult,
         assessment_domain: RiskAssessment,
         policy_model: PolicyModel,
+        *,
+        tenant_id: str,
     ) -> RiskAssessmentModel:
         """
         Add all records to the current transaction and flush them.
@@ -525,6 +552,7 @@ class RiskOrchestrationService:
         """
         detection_model = DetectionModel(
             event_id=detection_domain.event_id,
+            tenant_id=tenant_id,
             correlation_id=detection_domain.correlation_id,
             source_type=detection_domain.source_type,
             severity=detection_domain.severity,
@@ -558,6 +586,7 @@ class RiskOrchestrationService:
 
         investigation_model = InvestigationModel(
             investigation_id=investigation_domain.investigation_id,
+            tenant_id=tenant_id,
             detection_event_id=detection_domain.event_id,
             correlation_id=investigation_domain.correlation_id,
             event_frequency=(investigation_domain.telemetry.event_frequency),
@@ -572,6 +601,7 @@ class RiskOrchestrationService:
 
         assessment_model = RiskAssessmentModel(
             assessment_id=assessment_domain.assessment_id,
+            tenant_id=tenant_id,
             detection_event_id=detection_domain.event_id,
             policy_id=policy_model.policy_id,
             correlation_id=assessment_domain.correlation_id,

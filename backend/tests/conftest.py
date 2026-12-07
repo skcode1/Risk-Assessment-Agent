@@ -276,6 +276,7 @@ async def api_client(
         {
             "sub": "00000000-0000-0000-0000-000000000001",
             "preferred_username": "integration_tester",
+            "tenant_id": "tenant-default",
             "roles": [
                 "ROLE_SECURITY_ADMIN",
                 "ROLE_SOC_LEAD",

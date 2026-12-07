@@ -64,42 +64,64 @@ class TestCrossRoleAndCrossTenantDenial:
     async def test_cross_tenant_assessment_read_denial(
         self, security_client: AsyncClient
     ):
-        """Cross-tenant reading is rejected or isolated at boundary."""
-        analyst_role = get_analyst_role()
-        token_a = create_mock_jwt_token(
-            roles=[analyst_role],
-            scopes=["assessments:read", "assessments:write"],
-        )
-        token_b = create_mock_jwt_token(
-            roles=[analyst_role],
-            scopes=["assessments:read"],
+        """Cross-tenant reading must never return 200 across tenant boundaries."""
+        from app.core.database import get_db_session
+        from app.core.redis import get_redis_client
+        from app.main import app
+        from tests.security.test_tenant_isolation import (
+            _build_seed_policy,
+            _InMemoryAsyncRedis,
+            _MultiTenantInMemoryAsyncSession,
+            _v1_assessment_payload,
         )
 
-        create_payload = {
-            "detection_event": {
-                "source_type": "EDR",
-                "severity": "HIGH",
-                "metrics": {"confidence": 95.0},
-                "context": {"source_ip": "10.0.0.12"},
-            },
-            "investigation_result": {
-                "telemetry": {"event_frequency": 2, "endpoints_touched": 1}
-            },
-        }
-        res_a = await security_client.post(
-            "/v1/assessments",
-            json=create_payload,
-            headers={"Authorization": f"Bearer {token_a}"},
-        )
-        if res_a.status_code in (200, 201):
+        db_double = _MultiTenantInMemoryAsyncSession(_build_seed_policy())
+        redis_double = _InMemoryAsyncRedis()
+
+        async def _override_db():
+            yield db_double
+
+        async def _override_redis():
+            yield redis_double
+
+        prev_db = app.dependency_overrides.get(get_db_session)
+        prev_redis = app.dependency_overrides.get(get_redis_client)
+        app.dependency_overrides[get_db_session] = _override_db
+        app.dependency_overrides[get_redis_client] = _override_redis
+        try:
+            token_a = create_mock_jwt_token(
+                roles=[SystemRole.SOC_ANALYST_TIER_1],
+                scopes=["assessments:read", "assessments:write"],
+                tenant_id="tenant_alpha",
+            )
+            token_b = create_mock_jwt_token(
+                roles=[SystemRole.SOC_ANALYST_TIER_1],
+                scopes=["assessments:read"],
+                tenant_id="tenant_beta",
+            )
+
+            res_a = await security_client.post(
+                "/v1/risk-assessments",
+                json=_v1_assessment_payload(),
+                headers={"Authorization": f"Bearer {token_a}"},
+            )
+            assert res_a.status_code == 201, res_a.text
             assessment_id = res_a.json()["assessment_id"]
+
             res_b = await security_client.get(
-                f"/v1/assessments/{assessment_id}",
+                f"/v1/risk-assessments/{assessment_id}",
                 headers={"Authorization": f"Bearer {token_b}"},
             )
-            assert res_b.status_code in (200, 403, 404)
-        else:
-            assert res_a.status_code in (403, 404)
+            assert res_b.status_code in (403, 404)
+        finally:
+            if prev_db is None:
+                app.dependency_overrides.pop(get_db_session, None)
+            else:
+                app.dependency_overrides[get_db_session] = prev_db
+            if prev_redis is None:
+                app.dependency_overrides.pop(get_redis_client, None)
+            else:
+                app.dependency_overrides[get_redis_client] = prev_redis
 
     async def test_cross_tenant_policy_mutation_denial(
         self, security_client: AsyncClient

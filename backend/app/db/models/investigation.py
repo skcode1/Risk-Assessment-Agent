@@ -48,6 +48,12 @@ class InvestigationModel(Base):
         nullable=False,
     )
 
+    tenant_id: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        index=True,
+    )
+
     detection_event_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey("detections.event_id", ondelete="CASCADE"),
@@ -130,6 +136,29 @@ class InvestigationModel(Base):
         onupdate=lambda: datetime.now(UTC),
     )
 
+    @property
+    def telemetry(self) -> dict[str, Any]:
+        """Adapts flat ORM telemetry columns to InvestigationTelemetryMetrics."""
+        return {
+            "event_frequency": self.event_frequency,
+            "endpoints_touched": self.endpoints_touched,
+            "endpoint_class": self.dominant_endpoint_class,
+            "historical_incident_count": self.historical_incident_count,
+            "severity_hint": (
+                float(self.severity_hint) if self.severity_hint is not None else None
+            ),
+        }
+
+    @property
+    def investigated_at(self) -> datetime:
+        """Exposes creation timestamp for API response serialization."""
+        return self.created_at
+
+    @property
+    def evidence_summary(self) -> dict[str, Any]:
+        """Exposes telemetry_metadata as evidence_summary for response schemas."""
+        return self.telemetry_metadata or {}
+
     # Relationships
     detection: Mapped["DetectionModel"] = relationship(
         "DetectionModel",
@@ -160,5 +189,10 @@ class InvestigationModel(Base):
             "ix_investigations_endpoint_class_frequency",
             "dominant_endpoint_class",
             "event_frequency",
+        ),
+        Index(
+            "ix_investigations_tenant_created_at",
+            "tenant_id",
+            "created_at",
         ),
     )

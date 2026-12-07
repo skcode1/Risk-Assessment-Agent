@@ -77,6 +77,7 @@ async def ingest_investigation_telemetry(
             )
             result = await investigation_service.ingest_investigation(
                 request=request,
+                tenant_id=claims.tenant_id,
                 actor_identifier=claims.preferred_username or claims.sub,
             )
             return status.HTTP_201_CREATED, result
@@ -120,7 +121,8 @@ async def get_investigation_by_id(
         span.set_attribute("actor_sub", claims.sub)
 
         stmt = select(InvestigationModel).where(
-            InvestigationModel.investigation_id == investigation_id
+            InvestigationModel.investigation_id == investigation_id,
+            InvestigationModel.tenant_id == claims.tenant_id,
         )
         result = await db.execute(stmt)
         record = result.scalars().first()
@@ -152,7 +154,10 @@ async def get_investigation_by_correlation_id(
 
         stmt = (
             select(InvestigationModel)
-            .where(InvestigationModel.correlation_id == correlation_id)
+            .where(
+                InvestigationModel.correlation_id == correlation_id,
+                InvestigationModel.tenant_id == claims.tenant_id,
+            )
             .order_by(InvestigationModel.created_at.desc())
         )
         result = await db.execute(stmt)
@@ -187,7 +192,9 @@ async def list_investigations(
     with tracer.start_as_current_span("api.v1.endpoints.list_investigations") as span:
         span.set_attribute("actor_sub", claims.sub)
 
-        stmt = select(InvestigationModel)
+        stmt = select(InvestigationModel).where(
+            InvestigationModel.tenant_id == claims.tenant_id
+        )
 
         if dominant_class is not None:
             stmt = stmt.where(

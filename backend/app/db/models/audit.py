@@ -42,6 +42,12 @@ class AuditLogModel(Base):
         nullable=False,
     )
 
+    tenant_id: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        index=True,
+    )
+
     # Actor identity (e.g. username, email, or token subject)
     actor: Mapped[str] = mapped_column(
         String(255),
@@ -123,4 +129,5 @@ class AuditLogModel(Base):
         Index("ix_audit_logs_actor_created_at", "actor", "created_at"),
         Index("ix_audit_logs_action_created_at", "action", "created_at"),
         Index("ix_audit_logs_assessment_created_at", "assessment_id", "created_at"),
+        Index("ix_audit_logs_tenant_created_at", "tenant_id", "created_at"),
     )

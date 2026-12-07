@@ -290,6 +290,7 @@ class TestRiskServiceEvidenceGate:
             await service.assess_domain_risk(
                 detection=detection,
                 investigation=None,
+                tenant_id="tenant-test",
             )
         assert exc_info.value.status_code == 422
         assert exc_info.value.error_code == "INSUFFICIENT_EVIDENCE"
@@ -321,7 +322,7 @@ class TestRiskServiceEvidenceGate:
         )
 
         with pytest.raises(InsufficientEvidenceException) as exc_info:
-            await service.assess_risk(request=request)
+            await service.assess_risk(request=request, tenant_id="tenant-test")
         assert exc_info.value.status_code == 422
         assert exc_info.value.error_code == "INSUFFICIENT_EVIDENCE"
         mock_kernel.evaluate.assert_not_called()

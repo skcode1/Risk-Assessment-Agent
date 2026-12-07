@@ -6,7 +6,7 @@ GET /api/v1/risk-assessments/{assessment_id} (forensic retrieval),
 analyst score override workflows, and host containment triggers with strict RBAC.
 """
 
-from datetime import UTC, datetime
+import logging
 from decimal import Decimal
 from typing import Annotated, Any
 
@@ -21,7 +21,6 @@ from fastapi import (
     status,
 )
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.adapters import (
@@ -41,11 +40,11 @@ from app.core.idempotency import IdempotencyManager
 from app.core.redis import get_redis_client
 from app.core.security import TokenClaims, require_roles, require_scopes
 from app.core.telemetry import get_tracer
-from app.db.models.assessment import RiskAssessmentModel
-from app.db.models.audit import AuditLogModel
+from app.db.repositories import AssessmentRepository
 from app.schemas.assessment import AssessmentDetailResponse
 from app.services.risk_service import RiskOrchestrationService
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 tracer = get_tracer()
 
@@ -60,11 +59,13 @@ async def list_risk_assessments(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     claims: Annotated[TokenClaims, Depends(require_scopes("assessments:read"))],
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[AssessmentDetailResponse]:
-    """Lists recent risk assessments for authenticated analysts."""
-    stmt = select(RiskAssessmentModel).limit(limit)
-    result = await db.execute(stmt)
-    records = result.scalars().all()
+    """Lists recent risk assessments strictly scoped to the caller's tenant."""
+    repo = AssessmentRepository(db)
+    records = await repo.list_assessments(
+        tenant_id=claims.tenant_id, limit=limit, offset=offset
+    )
     return [AssessmentDetailResponse.from_record(r) for r in records]
 
 
@@ -79,7 +80,18 @@ async def evaluate_risk_assessment(
     response: Response,
     db: Annotated[AsyncSession, Depends(get_db_session)],
     redis: Annotated[aioredis.Redis, Depends(get_redis_client)],
-    claims: Annotated[TokenClaims, Depends(require_scopes("assessments:write"))],
+    claims: Annotated[
+        TokenClaims,
+        Depends(require_scopes("assessments:write")),
+        Depends(
+            require_roles(
+                "ROLE_SOC_ANALYST_L1",
+                "ROLE_SOC_ANALYST_L2",
+                "ROLE_SOC_LEAD",
+                "ROLE_SECURITY_ADMIN",
+            )
+        ),
+    ],
     idempotency_key: Annotated[
         StrictExternalId | None,
         Header(
@@ -95,6 +107,7 @@ async def evaluate_risk_assessment(
     """Executes deterministic scoring via explicit V1 schema adapters and Redis idempotency locking."""
     with tracer.start_as_current_span("endpoints.evaluate_risk_assessment") as span:
         span.set_attribute("actor_sub", claims.sub)
+        span.set_attribute("tenant_id", claims.tenant_id)
         span.set_attribute(
             "correlation_id", str(request.detection_event.correlation_id)
         )
@@ -134,6 +147,7 @@ async def evaluate_risk_assessment(
             assessment_domain, assessment_model = await risk_service.assess_domain_risk(
                 detection=detection_domain,
                 investigation=investigation_domain,
+                tenant_id=claims.tenant_id,
                 policy_version=policy_version,
             )
             v1_result = to_v1_risk_response(
@@ -190,14 +204,17 @@ async def get_risk_assessment_by_id(
     db: Annotated[AsyncSession, Depends(get_db_session)],
     claims: Annotated[TokenClaims, Depends(require_scopes("assessments:read"))],
 ) -> AssessmentDetailResponse:
-    """Retrieves full details of an evaluated risk assessment."""
-    stmt = select(RiskAssessmentModel).where(
-        RiskAssessmentModel.assessment_id == assessment_id
-    )
-    result = await db.execute(stmt)
-    record = result.scalars().first()
+    """Retrieves full details of an evaluated risk assessment within the caller's tenant."""
+    repo = AssessmentRepository(db)
+    record = await repo.get_assessment(assessment_id, tenant_id=claims.tenant_id)
 
     if record is None:
+        logger.warning(
+            "Assessment lookup denied/not found: assessment_id=%s tenant_id=%s actor=%s",
+            assessment_id,
+            claims.tenant_id,
+            claims.sub,
+        )
         raise AssessmentNotFoundException(assessment_id=str(assessment_id))
 
     return AssessmentDetailResponse.from_record(record)
@@ -221,44 +238,26 @@ async def override_risk_assessment(
         Depends(require_roles("ROLE_SOC_LEAD", "ROLE_SECURITY_ADMIN")),
     ],
 ) -> AssessmentDetailResponse:
-    """Applies a human-in-the-loop analyst override with mandatory audit logging."""
-    stmt = select(RiskAssessmentModel).where(
-        RiskAssessmentModel.assessment_id == assessment_id
+    """Applies a human-in-the-loop analyst override strictly within the caller's tenant."""
+    repo = AssessmentRepository(db)
+    record = await repo.override_assessment(
+        assessment_id,
+        tenant_id=claims.tenant_id,
+        override_score=Decimal(str(request.override_score)),
+        override_rating=request.override_rating,
+        justification=request.justification,
+        actor=claims.preferred_username or claims.sub,
+        ticket_reference=request.ticket_reference,
     )
-    result = await db.execute(stmt)
-    record = result.scalars().first()
 
     if record is None:
+        logger.warning(
+            "Override denied/not found: assessment_id=%s tenant_id=%s actor=%s",
+            assessment_id,
+            claims.tenant_id,
+            claims.sub,
+        )
         raise AssessmentNotFoundException(assessment_id=str(assessment_id))
-
-    quantized_override = Decimal(str(request.override_score)).quantize(Decimal("0.1"))
-    if not (Decimal("0.0") <= quantized_override <= Decimal("100.0")):
-        raise ValueError("Override risk score must fall strictly within [0.0, 100.0].")
-
-    audit_log = AuditLogModel(
-        assessment_id=record.assessment_id,
-        action="ANALYST_SCORE_OVERRIDE",
-        actor=claims.preferred_username or claims.sub,
-        details={
-            "previous_score": str(record.risk_score),
-            "previous_rating": record.rating.value,
-            "override_score": str(quantized_override),
-            "override_rating": request.override_rating.value,
-            "justification": request.justification,
-            "ticket_reference": request.ticket_reference,
-        },
-        timestamp=datetime.now(UTC),
-    )
-    db.add(audit_log)
-
-    record.override_score = quantized_override
-    record.override_rating = request.override_rating
-    record.override_justification = request.justification
-    record.overridden_by = claims.preferred_username or claims.sub
-    record.overridden_at = datetime.now(UTC)
-
-    await db.flush()
-    await db.refresh(record)
 
     return AssessmentDetailResponse.from_record(record)
 
@@ -273,6 +272,7 @@ async def trigger_containment_action(
         StrictUUID, Path(description="Primary UUID of the risk assessment")
     ],
     payload: V1ContainmentActionRequest,
+    db: Annotated[AsyncSession, Depends(get_db_session)],
     claims: Annotated[
         TokenClaims,
         Depends(require_scopes("assessments:contain")),
@@ -281,10 +281,24 @@ async def trigger_containment_action(
         ),
     ],
 ) -> dict[str, Any]:
-    """Triggers automated containment workflows; restricted to Tier-2+ SOC roles."""
-    return {
-        "assessment_id": str(assessment_id),
-        "action": payload.action,
-        "status": "QUEUED",
-        "initiated_by": claims.sub,
-    }
+    """Triggers automated containment workflows strictly within the caller's tenant."""
+    repo = AssessmentRepository(db)
+    queued = await repo.trigger_containment(
+        assessment_id,
+        tenant_id=claims.tenant_id,
+        action=payload.action,
+        actor=claims.sub,
+        target_host=payload.target_host,
+        reason=payload.reason,
+        ticket_reference=payload.ticket_reference,
+    )
+    if queued is None:
+        logger.warning(
+            "Containment denied/not found: assessment_id=%s tenant_id=%s actor=%s",
+            assessment_id,
+            claims.tenant_id,
+            claims.sub,
+        )
+        raise AssessmentNotFoundException(assessment_id=str(assessment_id))
+
+    return queued

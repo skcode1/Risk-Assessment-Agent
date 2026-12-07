@@ -61,7 +61,14 @@ class _InMemoryAsyncSession:
         stmt_text = str(statement)
         if "FROM policies" in stmt_text:
             return _FakeScalarResult(first_obj=self.policy_model)
+        if "FROM risk_assessments" in stmt_text and "count(" not in stmt_text.lower():
+            assessments = [o for o in self.added if isinstance(o, RiskAssessmentModel)]
+            if assessments:
+                return _FakeScalarResult(first_obj=assessments[-1])
         return _FakeScalarResult(scalar_val=0)
+
+    def add(self, instance: Any) -> None:
+        self.added.append(instance)
 
     def add_all(self, instances: list[Any]) -> None:
         self.added.extend(instances)
@@ -71,6 +78,9 @@ class _InMemoryAsyncSession:
         for obj in self.added:
             if isinstance(obj, RiskAssessmentModel) and obj.created_at is None:
                 obj.created_at = now
+
+    async def commit(self) -> None:
+        pass
 
 
 class _FakePipeline:
@@ -230,6 +240,7 @@ async def v1_client(
         {
             "sub": "00000000-0000-0000-0000-000000000001",
             "preferred_username": "v1_tester",
+            "tenant_id": "tenant-default",
             "roles": ["ROLE_SECURITY_ADMIN", "ROLE_SOC_LEAD"],
             "scope": (
                 "assessments:read assessments:write "
@@ -635,7 +646,13 @@ class TestV1RiskAssessmentEndpointContract:
     async def test_rejects_strict_override_and_containment_violations_with_422(
         self, v1_client: AsyncClient
     ) -> None:
-        valid_id = str(uuid4())
+        create_resp = await v1_client.post(
+            "/v1/risk-assessments",
+            json=_v1_payload(confidence=0.9),
+            headers={"Idempotency-Key": f"v1-strict-ctl-{uuid4()}"},
+        )
+        assert create_resp.status_code == 201
+        valid_id = create_resp.json()["assessment_id"]
 
         bad_override = await v1_client.post(
             f"/v1/risk-assessments/{valid_id}/override",

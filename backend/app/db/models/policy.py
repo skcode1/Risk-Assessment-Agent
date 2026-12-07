@@ -44,6 +44,13 @@ class PolicyModel(Base):
         nullable=False,
     )
 
+    # Nullable for global/system baseline policies; non-null for tenant-owned policies
+    tenant_id: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+        index=True,
+    )
+
     name: Mapped[str] = mapped_column(
         String(255),
         nullable=False,
@@ -158,4 +165,5 @@ class PolicyModel(Base):
             name="ck_policies_weights_sum_unity",
         ),
         Index("ix_policies_version_active", "version", "is_active"),
+        Index("ix_policies_tenant_active", "tenant_id", "is_active"),
     )

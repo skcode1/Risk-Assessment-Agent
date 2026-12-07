@@ -42,9 +42,10 @@ def create_mock_jwt_token(
     username: str | None = None,
     roles: list[str] | None = None,
     scopes: list[str] | None = None,
+    tenant_id: str | None = "tenant-default",
 ) -> str:
     """Generates an RFC 7519 compliant JSON Web Token for dynamic authorization testing."""
-    payload = {
+    payload: dict[str, object] = {
         "sub": user_id or str(uuid4()),
         "preferred_username": username or "analyst",
         "roles": roles or [SystemRole.SOC_ANALYST_TIER_1],
@@ -52,6 +53,8 @@ def create_mock_jwt_token(
         "iat": datetime.now(UTC).timestamp(),
         "exp": datetime.now(UTC).timestamp() + 3600,
     }
+    if tenant_id is not None:
+        payload["tenant_id"] = tenant_id
     return jwt.encode(payload, TEST_SECRET_KEY, algorithm=TEST_ALGORITHM)
 
 

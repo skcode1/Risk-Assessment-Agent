@@ -50,6 +50,12 @@ class RiskAssessmentModel(Base):
         nullable=False,
     )
 
+    tenant_id: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        index=True,
+    )
+
     detection_event_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey("detections.event_id", ondelete="CASCADE"),
@@ -218,4 +224,5 @@ class RiskAssessmentModel(Base):
         ),
         Index("ix_risk_assessments_created_at_rating", "created_at", "rating"),
         Index("ix_risk_assessments_source_ip_created_at", "source_ip", "created_at"),
+        Index("ix_risk_assessments_tenant_created_at", "tenant_id", "created_at"),
     )

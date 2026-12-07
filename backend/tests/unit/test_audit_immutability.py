@@ -28,6 +28,7 @@ class TestAuditLogImmutability:
         """Create a sample detection for foreign key reference."""
         detection = DetectionModel(
             event_id=uuid4(),
+            tenant_id="tenant-default",
             correlation_id=uuid4(),
             source_type=DetectionSourceType.EDR,
             severity=DetectionSeverity.HIGH,
@@ -84,6 +85,7 @@ class TestAuditLogImmutability:
         """Create a sample risk assessment for foreign key reference."""
         assessment = RiskAssessmentModel(
             assessment_id=uuid4(),
+            tenant_id="tenant-default",
             detection_event_id=sample_detection.event_id,
             policy_id=sample_policy.policy_id,
             correlation_id=uuid4(),
@@ -120,6 +122,7 @@ class TestAuditLogImmutability:
     async def sample_audit_log(self, async_db_session, sample_assessment):
         """Create a sample audit log entry for testing."""
         audit_log = AuditLogModel(
+            tenant_id="tenant-default",
             actor="test-user",
             action="TEST_ACTION",
             assessment_id=sample_assessment.assessment_id,
@@ -137,6 +140,7 @@ class TestAuditLogImmutability:
     async def test_insert_audit_log_succeeds(self, async_db_session, sample_assessment):
         """INSERT operations should succeed on audit_logs."""
         audit_log = AuditLogModel(
+            tenant_id="tenant-default",
             actor="test-user",
             action="TEST_INSERT",
             assessment_id=sample_assessment.assessment_id,
@@ -249,6 +253,7 @@ class TestAuditLogImmutability:
         """Multiple INSERT operations should all succeed."""
         for i in range(5):
             audit_log = AuditLogModel(
+                tenant_id="tenant-default",
                 actor="test-user",
                 action=f"MULTI_INSERT_{i}",
                 assessment_id=sample_assessment.assessment_id,

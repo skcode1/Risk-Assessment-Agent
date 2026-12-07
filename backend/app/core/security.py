@@ -16,7 +16,7 @@ from fastapi.security import (
 from jose import JWTError, jwt
 from jose.backends import RSAKey
 from passlib.context import CryptContext
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import settings
 from app.core.exceptions import AuthenticationException, AuthorizationException
@@ -41,12 +41,27 @@ class TokenClaims(BaseModel):
     sub: str = Field(
         ..., description="Subject identifier (User/Agent UUID or system identifier)"
     )
-    tenant_id: str | None = Field(
-        default=None, description="Verified tenant/organization identifier"
+    tenant_id: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="Verified tenant/organization identifier",
     )
     preferred_username: str | None = Field(
         default=None, description="Human-readable identity name"
     )
+
+    @field_validator("tenant_id")
+    @classmethod
+    def validate_non_empty_tenant_id(cls, v: str) -> str:
+        if (
+            not isinstance(v, str)
+            or not v.strip()
+            or any(ord(c) < 32 or ord(c) == 127 for c in v)
+        ):
+            raise ValueError("Token 'tenant_id' claim must be a non-empty string.")
+        return v.strip()
+
     roles: list[str] = Field(
         default_factory=list, description="Assigned operational security roles"
     )
@@ -287,15 +302,21 @@ async def decode_and_verify_token(token: str) -> TokenClaims:
 
     raw_tenant = payload.get("tenant_id") or payload.get("tid") or payload.get("org_id")
 
-    raw_tenant = (
-        payload.get("tenant_id")
-        or payload.get("tid")
-        or payload.get("org_id")
-    )
+    raw_tenant = payload.get("tenant_id") or payload.get("tid") or payload.get("org_id")
+    if (
+        not isinstance(raw_tenant, str)
+        or not raw_tenant.strip()
+        or len(raw_tenant.strip()) > 128
+        or any(ord(c) < 32 or ord(c) == 127 for c in raw_tenant)
+    ):
+        raise AuthenticationException(
+            message="Token payload is missing a valid non-empty 'tenant_id' claim.",
+            context={"missing_claims": ["tenant_id"]},
+        )
 
     return TokenClaims(
         sub=str(raw_sub),
-        tenant_id=str(raw_tenant) if raw_tenant is not None else None,
+        tenant_id=raw_tenant.strip(),
         preferred_username=payload.get("preferred_username"),
         roles=payload.get("roles", []),
         scopes=parsed_scopes,

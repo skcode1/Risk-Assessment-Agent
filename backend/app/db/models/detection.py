@@ -47,6 +47,12 @@ class DetectionModel(Base):
         nullable=False,
     )
 
+    tenant_id: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        index=True,
+    )
+
     correlation_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),
         nullable=False,
@@ -169,4 +175,5 @@ class DetectionModel(Base):
         Index("ix_detections_correlation_detected_at", "correlation_id", "detected_at"),
         Index("ix_detections_source_ip_detected_at", "source_ip", "detected_at"),
         Index("ix_detections_rule_id_severity", "rule_id", "severity"),
+        Index("ix_detections_tenant_detected_at", "tenant_id", "detected_at"),
     )

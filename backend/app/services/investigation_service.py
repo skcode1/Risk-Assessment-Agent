@@ -69,17 +69,21 @@ class InvestigationOrchestrationService:
         self,
         request: InvestigationCreateRequest,
         actor_identifier: str | None = None,
+        *,
+        tenant_id: str,
     ) -> InvestigationResponse:
 
         with tracer.start_as_current_span(
             "investigation_service.ingest_investigation"
         ) as span:
+            span.set_attribute("tenant_id", tenant_id)
             span.set_attribute("correlation_id", str(request.correlation_id))
             span.set_attribute("detection_event_id", str(request.detection_event_id))
 
-            # Verify associated detection event exists
+            # Verify associated detection event exists within caller's tenant
             det_stmt = select(DetectionModel).where(
-                DetectionModel.event_id == request.detection_event_id
+                DetectionModel.event_id == request.detection_event_id,
+                DetectionModel.tenant_id == tenant_id,
             )
             det_result = await self.db.execute(det_stmt)
             detection_record = det_result.scalars().first()
@@ -111,6 +115,7 @@ class InvestigationOrchestrationService:
             investigation_id = uuid4()
             model = InvestigationModel(
                 investigation_id=investigation_id,
+                tenant_id=tenant_id,
                 detection_event_id=request.detection_event_id,
                 correlation_id=request.correlation_id,
                 event_frequency=enriched_frequency,

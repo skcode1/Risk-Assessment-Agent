@@ -43,7 +43,7 @@ async def get_active_policy(
     with tracer.start_as_current_span("api.v1.endpoints.get_active_policy") as span:
         span.set_attribute("actor_sub", claims.sub)
         service = PolicyManagementService(db_session=db, redis_client=redis)
-        return await service.get_active_policy()
+        return await service.get_active_policy(tenant_id=claims.tenant_id)
 
 
 @router.get(
@@ -63,7 +63,9 @@ async def get_policy_by_version(
         span.set_attribute("actor_sub", claims.sub)
         span.set_attribute("policy_version", version)
         service = PolicyManagementService(db_session=db)
-        return await service.get_policy_by_version(version=version)
+        return await service.get_policy_by_version(
+            version=version, tenant_id=claims.tenant_id
+        )
 
 
 @router.get(
@@ -83,7 +85,9 @@ async def get_policy_by_id(
         span.set_attribute("actor_sub", claims.sub)
         span.set_attribute("policy_id", str(policy_id))
         service = PolicyManagementService(db_session=db)
-        return await service.get_policy_by_id(policy_id=policy_id)
+        return await service.get_policy_by_id(
+            policy_id=policy_id, tenant_id=claims.tenant_id
+        )
 
 
 @router.get(
@@ -110,6 +114,7 @@ async def list_policies(
             include_inactive=include_inactive,
             limit=limit,
             offset=offset,
+            tenant_id=claims.tenant_id,
         )
 
 
@@ -141,6 +146,7 @@ async def create_policy(
         return await service.create_policy(
             request=request,
             actor_identifier=claims.preferred_username or claims.sub,
+            tenant_id=claims.tenant_id,
         )
 
 
@@ -166,7 +172,9 @@ async def activate_policy(
         span.set_attribute("actor_sub", claims.sub)
         span.set_attribute("target_policy_version", version)
         service = PolicyManagementService(db_session=db, redis_client=redis)
-        return await service.activate_policy(version=version)
+        return await service.activate_policy(
+            version=version, tenant_id=claims.tenant_id
+        )
 
 
 @router.patch(
@@ -192,4 +200,6 @@ async def update_policy(
         span.set_attribute("actor_sub", claims.sub)
         span.set_attribute("target_policy_version", version)
         service = PolicyManagementService(db_session=db, redis_client=redis)
-        return await service.update_policy(version=version, request=request)
+        return await service.update_policy(
+            version=version, request=request, tenant_id=claims.tenant_id
+        )

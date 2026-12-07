@@ -28,6 +28,7 @@ class TestAuditOverrideConsistency:
         event_id = uuid4()
         detection = DetectionModel(
             event_id=event_id,
+            tenant_id="tenant-default",
             correlation_id=uuid4(),
             source_type=DetectionSourceType.EDR,
             severity=DetectionSeverity.HIGH,
@@ -42,6 +43,7 @@ class TestAuditOverrideConsistency:
         assessment_id = uuid4()
         assessment = RiskAssessmentModel(
             assessment_id=assessment_id,
+            tenant_id="tenant-default",
             detection_event_id=event_id,
             policy_id=policy_id,
             correlation_id=detection.correlation_id,
