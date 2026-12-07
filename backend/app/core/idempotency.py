@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -24,9 +25,19 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import RedisError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from app.core.exceptions import IdempotencyConflictException
+from app.core.exceptions import (
+    BaseAppException,
+    GatewayTimeoutException,
+    IdempotencyConflictException,
+    ServiceUnavailableException,
+)
 from app.core.security import TokenClaims
+
+logger = logging.getLogger(__name__)
 
 IdempotencyConflictError = IdempotencyConflictException
 
@@ -103,6 +114,24 @@ class IdempotencyOutcome:
     response_body: Any
 
 
+def _translate_redis_error(
+    exc: Exception, *, operation: str, idempotency_key: str
+) -> BaseAppException:
+    if isinstance(exc, (RedisTimeoutError, TimeoutError, asyncio.TimeoutError)):
+        return GatewayTimeoutException(
+            message=f"Redis {operation} timed out; retry request shortly.",
+            error_code="CACHE_TIMEOUT",
+            retry_after=2,
+            context={"idempotency_key": idempotency_key},
+        )
+    return ServiceUnavailableException(
+        message=f"Redis unavailable during {operation}; retry request shortly.",
+        error_code="CACHE_UNAVAILABLE",
+        retry_after=5,
+        context={"idempotency_key": idempotency_key},
+    )
+
+
 class IdempotencyManager:
     """
     Atomic idempotency coordinator supporting real async Redis and in-memory test doubles.
@@ -153,16 +182,44 @@ class IdempotencyManager:
                 ensure_ascii=False,
             )
 
-            acquired = await self.redis.set(
-                redis_key,
-                in_progress_record,
-                ex=self.lock_ttl_seconds,
-                nx=True,
-            )
+            try:
+                acquired = await self.redis.set(
+                    redis_key,
+                    in_progress_record,
+                    ex=self.lock_ttl_seconds,
+                    nx=True,
+                )
+            except (
+                RedisTimeoutError,
+                RedisConnectionError,
+                RedisError,
+                TimeoutError,
+                OSError,
+                ConnectionError,
+            ) as exc:
+                raise _translate_redis_error(
+                    exc,
+                    operation="idempotency lock acquisition",
+                    idempotency_key=idempotency_key,
+                ) from exc
             if acquired:
                 return IdempotencyAcquisition(acquired=True)
 
-            raw_existing = await self.redis.get(redis_key)
+            try:
+                raw_existing = await self.redis.get(redis_key)
+            except (
+                RedisTimeoutError,
+                RedisConnectionError,
+                RedisError,
+                TimeoutError,
+                OSError,
+                ConnectionError,
+            ) as exc:
+                raise _translate_redis_error(
+                    exc,
+                    operation="idempotency lock inspection",
+                    idempotency_key=idempotency_key,
+                ) from exc
             if raw_existing is None:
                 if time.monotonic() >= deadline:
                     raise IdempotencyConflictException(
@@ -172,6 +229,7 @@ class IdempotencyManager:
                             "retry request shortly."
                         ),
                         error_code="IDEMPOTENCY_CONFLICT",
+                        retry_after=1,
                     )
                 continue
 
@@ -211,6 +269,7 @@ class IdempotencyManager:
                         "retry shortly."
                     ),
                     error_code="IDEMPOTENCY_CONFLICT",
+                    retry_after=1,
                 )
 
             await asyncio.sleep(min(poll_interval, remaining))
@@ -241,15 +300,44 @@ class IdempotencyManager:
             separators=(",", ":"),
             ensure_ascii=False,
         )
-        await self.redis.set(
-            redis_key,
-            completed_record,
-            ex=self.retention_ttl_seconds,
-        )
+        try:
+            await self.redis.set(
+                redis_key,
+                completed_record,
+                ex=self.retention_ttl_seconds,
+            )
+        except (
+            RedisTimeoutError,
+            RedisConnectionError,
+            RedisError,
+            TimeoutError,
+            OSError,
+            ConnectionError,
+        ) as exc:
+            await self.release(redis_key=redis_key)
+            raise _translate_redis_error(
+                exc,
+                operation="idempotency completion cache write",
+                idempotency_key=redis_key.rsplit(":", 1)[-1],
+            ) from exc
 
     async def release(self, *, redis_key: str) -> None:
         """Delete an in-flight lock on failure so safe client retries can proceed."""
-        await self.redis.delete(redis_key)
+        try:
+            await self.redis.delete(redis_key)
+        except (
+            RedisTimeoutError,
+            RedisConnectionError,
+            RedisError,
+            TimeoutError,
+            OSError,
+            ConnectionError,
+        ) as exc:
+            logger.warning(
+                "Best-effort idempotency lock release failed for %s: %s",
+                redis_key,
+                exc,
+            )
 
     async def execute(
         self,

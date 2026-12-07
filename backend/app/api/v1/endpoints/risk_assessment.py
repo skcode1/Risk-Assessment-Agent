@@ -146,12 +146,20 @@ async def evaluate_risk_assessment(
                 db_session=db,
                 redis_client=redis,
             )
-            assessment_domain, assessment_model = await risk_service.assess_domain_risk(
-                detection=detection_domain,
-                investigation=investigation_domain,
-                tenant_id=claims.tenant_id,
-                policy_version=policy_version,
-            )
+            try:
+                (
+                    assessment_domain,
+                    assessment_model,
+                ) = await risk_service.assess_domain_risk(
+                    detection=detection_domain,
+                    investigation=investigation_domain,
+                    tenant_id=claims.tenant_id,
+                    policy_version=policy_version,
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
             v1_result = to_v1_risk_response(
                 assessment_domain,
                 policy_id=assessment_model.policy_id,

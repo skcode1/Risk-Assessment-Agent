@@ -21,10 +21,10 @@ from datetime import UTC, datetime
 from typing import Any, Self
 from uuid import uuid4
 
+import jwt
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from jose import jwt
 
 from app.core.config import settings
 from app.core.database import get_db_session
@@ -84,6 +84,12 @@ class _ConcurrentInMemoryAsyncSession:
         for obj in self.added:
             if isinstance(obj, RiskAssessmentModel) and obj.created_at is None:
                 obj.created_at = now
+
+    async def commit(self) -> None:
+        pass
+
+    async def rollback(self) -> None:
+        pass
 
     @property
     def assessment_rows(self) -> list[RiskAssessmentModel]:

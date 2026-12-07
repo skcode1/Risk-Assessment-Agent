@@ -1,5 +1,6 @@
 import logging
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -24,17 +25,24 @@ class Base(DeclarativeBase):
 def create_app_engine() -> AsyncEngine:
     connection_url = str(settings.db.ASYNC_DATABASE_URI)
 
+    connect_args: dict[str, Any] = {}
+    if connection_url.startswith("postgresql+asyncpg"):
+        connect_args = {
+            "timeout": float(settings.db.DB_CONNECT_TIMEOUT),
+            "command_timeout": float(settings.db.DB_COMMAND_TIMEOUT),
+            "server_settings": {
+                "application_name": settings.app.PROJECT_NAME,
+                "timezone": "UTC",
+                "statement_timeout": str(int(settings.db.DB_STATEMENT_TIMEOUT_MS)),
+            },
+        }
+
     engine: AsyncEngine = create_async_engine(
         connection_url,
         poolclass=NullPool,
         echo=settings.db.DB_ECHO,
         pool_pre_ping=True,
-        connect_args={
-            "server_settings": {
-                "application_name": settings.app.PROJECT_NAME,
-                "timezone": "UTC",
-            }
-        },
+        connect_args=connect_args,
     )
     return engine
 

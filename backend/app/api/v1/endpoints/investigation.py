@@ -75,11 +75,16 @@ async def ingest_investigation_telemetry(
                 db_session=db,
                 redis_client=redis,
             )
-            result = await investigation_service.ingest_investigation(
-                request=request,
-                tenant_id=claims.tenant_id,
-                actor_identifier=claims.preferred_username or claims.sub,
-            )
+            try:
+                result = await investigation_service.ingest_investigation(
+                    request=request,
+                    tenant_id=claims.tenant_id,
+                    actor_identifier=claims.preferred_username or claims.sub,
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
             return status.HTTP_201_CREATED, result
 
         if idempotency_key:

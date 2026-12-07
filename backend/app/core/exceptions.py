@@ -1,3 +1,5 @@
+import asyncio
+import logging
 import math
 from typing import Any
 
@@ -6,6 +8,18 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import RedisError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+from sqlalchemy.exc import (
+    DBAPIError,
+    IntegrityError,
+    InterfaceError,
+    OperationalError,
+)
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+
+logger = logging.getLogger(__name__)
 
 
 def _sanitize_json_value(value: Any) -> Any:
@@ -26,12 +40,14 @@ class BaseAppException(Exception):
         error_code: str = "INTERNAL_ERROR",
         status_code: int = 500,
         context: dict[str, Any] | None = None,
+        retry_after: int | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.error_code = error_code
         self.status_code = status_code
         self.context = context or {}
+        self.retry_after = retry_after
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -142,6 +158,7 @@ class IdempotencyConflictException(BaseAppException):
         error_code: str = "IDEMPOTENCY_CONFLICT",
         status_code: int = 409,
         context: dict[str, Any] | None = None,
+        retry_after: int | None = None,
     ) -> None:
         ctx = dict(context) if context else {}
         ctx.setdefault("idempotency_key", idempotency_key)
@@ -150,11 +167,57 @@ class IdempotencyConflictException(BaseAppException):
             error_code=error_code,
             status_code=status_code,
             context=ctx,
+            retry_after=retry_after,
+        )
+
+
+class ServiceUnavailableException(BaseAppException):
+    """Raised when a required backend dependency (PostgreSQL/Redis) is unreachable."""
+
+    def __init__(
+        self,
+        message: str = "Required backend service is temporarily unavailable.",
+        error_code: str = "SERVICE_UNAVAILABLE",
+        context: dict[str, Any] | None = None,
+        retry_after: int = 5,
+    ) -> None:
+        super().__init__(
+            message=message,
+            error_code=error_code,
+            status_code=503,
+            context=context,
+            retry_after=retry_after,
+        )
+
+
+class GatewayTimeoutException(BaseAppException):
+    """Raised when a required backend dependency (PostgreSQL/Redis) times out."""
+
+    def __init__(
+        self,
+        message: str = "Backend dependency operation timed out.",
+        error_code: str = "GATEWAY_TIMEOUT",
+        context: dict[str, Any] | None = None,
+        retry_after: int = 2,
+    ) -> None:
+        super().__init__(
+            message=message,
+            error_code=error_code,
+            status_code=504,
+            context=context,
+            retry_after=retry_after,
         )
 
 
 async def app_exception_handler(_: Request, exc: BaseAppException) -> JSONResponse:
-    return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
+    headers = (
+        {"Retry-After": str(exc.retry_after)} if exc.retry_after is not None else None
+    )
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=exc.to_dict(),
+        headers=headers,
+    )
 
 
 async def value_error_handler(_: Request, exc: ValueError) -> JSONResponse:
@@ -224,14 +287,78 @@ async def pydantic_validation_handler(_: Request, exc: ValidationError) -> JSONR
     )
 
 
+async def redis_timeout_handler(_: Request, exc: RedisTimeoutError) -> JSONResponse:
+    logger.warning("Redis command timed out: %s", exc)
+    return JSONResponse(
+        status_code=504,
+        content={
+            "error_code": "CACHE_TIMEOUT",
+            "message": "Distributed cache operation timed out; retry shortly.",
+            "status_code": 504,
+        },
+        headers={"Retry-After": "2"},
+    )
+
+
+async def redis_error_handler(_: Request, exc: RedisError) -> JSONResponse:
+    logger.error("Redis infrastructure failure: %s", exc)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error_code": "CACHE_UNAVAILABLE",
+            "message": "Distributed cache service is temporarily unavailable; retry shortly.",
+            "status_code": 503,
+        },
+        headers={"Retry-After": "5"},
+    )
+
+
+async def database_timeout_handler(_: Request, exc: Exception) -> JSONResponse:
+    logger.warning("Database or operation timed out: %s", exc)
+    return JSONResponse(
+        status_code=504,
+        content={
+            "error_code": "DATABASE_TIMEOUT",
+            "message": "Database operation timed out; retry shortly.",
+            "status_code": 504,
+        },
+        headers={"Retry-After": "2"},
+    )
+
+
+async def database_integrity_handler(_: Request, exc: IntegrityError) -> JSONResponse:
+    logger.warning("Database integrity conflict: %s", exc)
+    return JSONResponse(
+        status_code=409,
+        content={
+            "error_code": "RESOURCE_CONFLICT",
+            "message": "Request conflicts with an existing persisted resource.",
+            "status_code": 409,
+        },
+    )
+
+
+async def database_unavailable_handler(_: Request, exc: Exception) -> JSONResponse:
+    logger.error("Database connection/operational failure: %s", exc)
+    return JSONResponse(
+        status_code=503,
+        content={
+            "error_code": "DATABASE_UNAVAILABLE",
+            "message": "Database service is temporarily unavailable; retry shortly.",
+            "status_code": 503,
+        },
+        headers={"Retry-After": "5"},
+    )
+
+
 async def unhandled_exception_handler(_: Request, exc: Exception) -> JSONResponse:
+    logger.error("Unhandled exception at API boundary: %s", exc, exc_info=exc)
     return JSONResponse(
         status_code=500,
         content={
             "error_code": "INTERNAL_SERVER_ERROR",
             "message": "An unexpected server error occurred.",
             "status_code": 500,
-            "context": {"detail": str(exc)},
         },
     )
 
@@ -241,4 +368,15 @@ def register_exception_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ValueError, value_error_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(ValidationError, pydantic_validation_handler)
+    app.add_exception_handler(RedisTimeoutError, redis_timeout_handler)
+    app.add_exception_handler(RedisConnectionError, redis_error_handler)
+    app.add_exception_handler(RedisError, redis_error_handler)
+    app.add_exception_handler(SQLAlchemyTimeoutError, database_timeout_handler)
+    app.add_exception_handler(asyncio.TimeoutError, database_timeout_handler)
+    app.add_exception_handler(TimeoutError, database_timeout_handler)
+    app.add_exception_handler(IntegrityError, database_integrity_handler)
+    app.add_exception_handler(OperationalError, database_unavailable_handler)
+    app.add_exception_handler(InterfaceError, database_unavailable_handler)
+    app.add_exception_handler(DBAPIError, database_unavailable_handler)
+    app.add_exception_handler(ConnectionRefusedError, database_unavailable_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)

@@ -16,11 +16,15 @@ redis_client: Redis | None = None
 
 
 def get_redis_connection_pool() -> aioredis.ConnectionPool:
-    """Creates a connection pool honoring settings and TLS flags."""
+    """Creates a connection pool honoring settings, timeouts, and TLS flags."""
     return aioredis.ConnectionPool.from_url(
         settings.redis.connection_url,
         max_connections=50,
         decode_responses=True,
+        socket_connect_timeout=float(settings.redis.REDIS_SOCKET_CONNECT_TIMEOUT),
+        socket_timeout=float(settings.redis.REDIS_SOCKET_TIMEOUT),
+        retry_on_timeout=False,
+        health_check_interval=30,
     )
 
 

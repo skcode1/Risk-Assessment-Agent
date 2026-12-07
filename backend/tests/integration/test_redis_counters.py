@@ -5,6 +5,8 @@ and dynamic telemetry counter aggregations using an isolated Redis container.
 """
 
 import asyncio
+import contextlib
+import os
 import time
 from collections.abc import AsyncGenerator
 from uuid import uuid4
@@ -16,26 +18,54 @@ from testcontainers.redis import RedisContainer
 
 
 @pytest.fixture(scope="module")
-def redis_container() -> RedisContainer:
-    """Spins up an isolated Redis container for the integration test module."""
-    container = RedisContainer("redis:7.2-alpine")
-    container.start()
-    yield container
-    container.stop()
+def redis_container() -> RedisContainer | None:
+    """Provides isolated Redis via REDIS_URL or spins up a Redis Testcontainer."""
+    if os.getenv("REDIS_URL"):
+        yield None
+        return
+
+    try:
+        container = RedisContainer("redis:7.2-alpine")
+        container.start()
+    except Exception as exc:
+        pytest.skip(f"Redis unavailable (set REDIS_URL or start Docker): {exc}")
+        return
+
+    try:
+        yield container
+    finally:
+        container.stop()
 
 
 @pytest_asyncio.fixture
 async def redis_client(
-    redis_container: RedisContainer,
+    redis_container: RedisContainer | None,
 ) -> AsyncGenerator[aioredis.Redis, None]:
     """Provides a connected, isolated async Redis client with automatic test cleanup."""
-    host = redis_container.get_container_host_ip()
-    port = int(redis_container.get_exposed_port(6379))
-    client = aioredis.Redis(host=host, port=port, decode_responses=True)
-    await client.flushall()
-    yield client
-    await client.flushall()
-    await client.aclose()
+    redis_url = os.getenv("REDIS_URL")
+    if redis_url:
+        client = aioredis.Redis.from_url(
+            redis_url, decode_responses=True, socket_connect_timeout=2.0
+        )
+    else:
+        assert redis_container is not None
+        host = redis_container.get_container_host_ip()
+        port = int(redis_container.get_exposed_port(6379))
+        client = aioredis.Redis(host=host, port=port, decode_responses=True)
+
+    try:
+        await client.flushdb()
+    except Exception as exc:
+        await client.aclose()
+        pytest.skip(f"Redis unreachable: {exc}")
+        return
+
+    try:
+        yield client
+    finally:
+        with contextlib.suppress(Exception):
+            await client.flushdb()
+        await client.aclose()
 
 
 class RedisSlidingWindowCounter:

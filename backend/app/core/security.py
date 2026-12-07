@@ -7,14 +7,15 @@ from typing import Any
 from uuid import UUID
 
 import httpx
+import jwt
 from fastapi import Depends
 from fastapi.security import (
     HTTPAuthorizationCredentials,
     HTTPBearer,
     SecurityScopes,
 )
-from jose import JWTError, jwt
-from jose.backends import RSAKey
+from jwt import PyJWK
+from jwt.exceptions import InvalidTokenError
 from passlib.context import CryptContext
 from pydantic import BaseModel, Field, field_validator
 
@@ -133,13 +134,13 @@ async def get_jwks() -> dict[str, Any]:
         return _jwks_cache["keys"]
 
 
-def _get_rsa_key_from_jwks(token: str, jwks: dict[str, Any]) -> RSAKey:
-    """Extract RSA key from JWKS matching the token's kid."""
+def _get_rsa_key_from_jwks(token: str, jwks: dict[str, Any]) -> Any:
+    """Extract RSA public key from JWKS matching the token's kid."""
 
     # Get kid from token header
     try:
         header = jwt.get_unverified_header(token)
-    except JWTError as e:
+    except InvalidTokenError as e:
         raise AuthenticationException(
             message=f"Invalid token header: {e}",
             context={"token_error": str(e)},
@@ -154,7 +155,7 @@ def _get_rsa_key_from_jwks(token: str, jwks: dict[str, Any]) -> RSAKey:
     # Find matching key in JWKS
     for key in jwks.get("keys", []):
         if key.get("kid") == kid:
-            return RSAKey(key, algorithm="RS256")
+            return PyJWK.from_dict(key, algorithm="RS256").key
 
     raise AuthenticationException(
         message=f"No matching key found in JWKS for kid: {kid}",
@@ -268,7 +269,7 @@ async def decode_and_verify_token(token: str) -> TokenClaims:
                 settings.security.JWT_SECRET_KEY.get_secret_value(),
                 algorithms=[algorithm],
             )
-    except JWTError as err:
+    except InvalidTokenError as err:
         raise AuthenticationException(
             message=f"Invalid or expired authorization token: {err}",
             context={"token_error": str(err)},
@@ -299,8 +300,6 @@ async def decode_and_verify_token(token: str) -> TokenClaims:
         parsed_scopes = [str(s).strip() for s in raw_scope if str(s).strip()]
     else:
         parsed_scopes = []
-
-    raw_tenant = payload.get("tenant_id") or payload.get("tid") or payload.get("org_id")
 
     raw_tenant = payload.get("tenant_id") or payload.get("tid") or payload.get("org_id")
     if (

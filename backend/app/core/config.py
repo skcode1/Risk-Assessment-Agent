@@ -85,6 +85,9 @@ class DatabaseSettings(BaseSettings):
     DB_MAX_OVERFLOW: int = 10
     DB_POOL_TIMEOUT: int = 30
     DB_POOL_RECYCLE: int = 1800
+    DB_CONNECT_TIMEOUT: float = 5.0
+    DB_COMMAND_TIMEOUT: float = 10.0
+    DB_STATEMENT_TIMEOUT_MS: int = 10000
 
     # Backwards compatibility and alternative environment names
     POSTGRES_POOL_SIZE: int | None = None
@@ -153,6 +156,8 @@ class RedisSettings(BaseSettings):
     REDIS_PASSWORD: SecretStr | None = None
     REDIS_DB: int = 0
     REDIS_URL: str | None = None
+    REDIS_SOCKET_CONNECT_TIMEOUT: float = 2.0
+    REDIS_SOCKET_TIMEOUT: float = 2.0
 
     @property
     def connection_url(self) -> str:

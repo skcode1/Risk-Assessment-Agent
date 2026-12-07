@@ -18,10 +18,10 @@ from datetime import UTC, datetime
 from typing import Any, Self
 from uuid import uuid4
 
+import jwt
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from jose import jwt
 from sqlalchemy import Select, Update
 
 from app.core.config import settings
